@@ -53,7 +53,7 @@ def test_fuzz_invariant(make_engine, cfg, seed):
             e.stop_to("ABC", rnd.choice(["BE", "1R", "slide"]))
         elif a < 0.54:
             e.panic("ABC")
-        elif a < 0.60 and "ABC" not in e.trades:
+        elif a < 0.60:                                   # new entry, or an add to the open position
             lv = px - Dec("0.30") if side is Side.LONG else px + Dec("0.31")
             e.set_level("ABC", lv)
             e.enter("ABC", side)

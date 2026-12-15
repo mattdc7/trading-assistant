@@ -58,7 +58,11 @@ def plan_entry(*, cfg, symbol: str, side: Side, big: bool, quote: Quote | None,
                trader_level: Decimal | None, ref_high: Decimal | None, ref_low: Decimal | None,
                risk, today: dt.date, buying_power: Decimal | None,
                entry_pending: bool = False, guard_blocked: str | None = None,
-               shortable_shares: int | None = None, connected: bool = True):
+               shortable_shares: int | None = None, connected: bool = True, add_to=None):
+    """add_to: (stop, held, avg) of the open position when the entry key adds to it.
+
+    An add uses the position's current stop as its risk level and is capped so that the total loss if
+    that stop is hit (shares held plus shares added) stays within the trade's risk amount."""
     if not connected:
         return Rejection("broker not connected/reconciled: entries blocked")
     if guard_blocked:
@@ -67,22 +71,38 @@ def plan_entry(*, cfg, symbol: str, side: Side, big: bool, quote: Quote | None,
         return Rejection("an entry is already pending on this ticker")
     if quote is None or quote.bid <= 0 or quote.ask <= 0 or quote.ask < quote.bid:
         return Rejection("no valid quote")
-    lv = resolve_risk_level(side, quote, trader_level, ref_high, ref_low, cfg)
-    if isinstance(lv, Rejection):
-        return lv
-    level, auto = lv
+    risk_cap = None
+    if add_to is not None:
+        stop, held, avg = (D(add_to[0]), int(add_to[1]), D(add_to[2]))
+        level, auto = stop, False
+        used = held * max(ZERO, side.sign * (avg - stop))         # loss on the shares held if the stop is hit
+        trade_risk = risk.limits().big_risk if big else risk.limits().normal_risk
+        risk_cap = trade_risk - used
+        if risk_cap <= 0:
+            return Rejection(f"position is already sized for its stop: {held} shares risk ${used:.2f} "
+                             f"of the ${trade_risk} trade risk")
+    else:
+        lv = resolve_risk_level(side, quote, trader_level, ref_high, ref_low, cfg)
+        if isinstance(lv, Rejection):
+            return lv
+        level, auto = lv
     price = touch(side, quote)
     # The level's side decides the direction; the key pressed must match it.
     if side is Side.LONG and not level < price:
-        return Rejection("risk level is above price: that is a short, not a long")
+        return Rejection("stop is above price: can't add to a long here" if add_to is not None
+                         else "risk level is above price: that is a short, not a long")
     if side is Side.SHORT and not level > price:
-        return Rejection("risk level is below price: that is a long, not a short")
+        return Rejection("stop is below price: can't add to a short here" if add_to is not None
+                         else "risk level is below price: that is a long, not a short")
     if abs(price - level) < min_stop_distance(quote, cfg):
         return Rejection(f"stop distance {abs(price - level)} is under the minimum {min_stop_distance(quote, cfg)}")
     cap = entry_cap(side, quote, cfg)
     per_share = abs(cap - level)
-    r = risk.check_entry(symbol, per_share, big, today)
+    r = risk.check_entry(symbol, per_share, big, today, risk_cap) if risk_cap is not None else \
+        risk.check_entry(symbol, per_share, big, today)
     if isinstance(r, Rejection):
+        if add_to is not None and "below 1" in r.reason:
+            return Rejection(f"room left in the trade risk (${risk_cap:.2f}) is less than 1 share at this stop")
         return r
     shares, reduced, risk_dollars = r
     if side is Side.SHORT:

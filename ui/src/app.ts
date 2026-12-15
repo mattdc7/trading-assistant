@@ -276,6 +276,8 @@ class App {
         <div>Stop ${f2(p.stop)} · risk level ${f2(p.risk_level)} · R/share ${f2(p.r)}</div>
         <div>Open R ${p.open_r == null ? "—" : p.open_r.toFixed(2)} · unrealized $${f2(p.unrealized)} · realized $${f2(p.realized)}</div>
         <div>Target ${f2(p.target)} (${fmtSize(p.target_size)})${p.exit_all ? " · <b>EXITING</b>" : ""}</div>
+        ${pv?.[p.side] ? (pv[p.side].rejected ? `<div class="muted">Add: ${pv[p.side].rejected}</div>`
+          : `<div>Add: up to <b>${pv[p.side].shares}</b> sh at stop ${f2(pv[p.side].level)}, cap ${f2(pv[p.side].cap)}</div>`) : ""}
         <div class="muted">${s.orders.map((o: any) => `${o.origin} ${o.qty} @ ${f2(o.stop ?? o.limit)} [${o.status}${o.busy ? ", pending" : ""}]`).join("<br>")}</div>`
       : `<div>Risk level ${f2(s.trader_level)} · target size ${fmtSize(s.target_size)}</div>${pvRow("long")}${pvRow("short")}`}
       <hr>
@@ -332,7 +334,8 @@ class App {
       el.appendChild(b);
     }
     const ack = document.createElement("button");
-    ack.textContent = "Ack guard";
+    ack.textContent = "Seen guard alert: unblock entries";
+    ack.title = "Acknowledge the Position Guard alert. Entries unblock only if the broker and the app now agree.";
     ack.onclick = () => this.send("guard_ack");
     el.appendChild(ack);
   }

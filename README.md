@@ -22,7 +22,7 @@ orders, protects the position, enforces the loss limits, and exits on command or
 
 ```bash
 pip install -r requirements.txt
-python -m pytest                       # 346 tests (SPEC §15 acceptance tests that belong to Phase 1, plus more)
+python -m pytest                       # 352 tests (SPEC §15 acceptance tests that belong to Phase 1, plus more)
 
 # Demo: simulated broker and synthetic prices, nothing reaches IBKR
 python -m engine.main --demo
@@ -70,13 +70,21 @@ Not yet done:
 2. **Partial exit (§6.5)**: the new stop for the remaining shares is placed once the broker confirms the
    reduced exit order, not before. Placing it earlier can over-cover if the modify is rejected (rule 5:
    the invariant wins). The remaining shares are unprotected for one round trip, as the spec already accepts.
-3. **Adding to an open position** is blocked (the spec doesn't describe it; R is locked at entry).
+3. **Adding to an open position** (decided by M): the same entry key adds shares, but only while the
+   position is smaller than the trade's risk amount allows at its *current* stop. The add's share count is
+   capped so that, if the stop is hit, the loss on all shares (held plus added) stays within that trade's
+   risk amount (normal or big, as the trade was opened). If the stop has been moved to break-even or into
+   profit, the held shares risk $0, so the full risk amount is available again. R per share stays locked
+   from the original entry; the average entry and target move with the add. Opposite-side entries are
+   refused while a position is open.
 4. **Position Guard, smaller than expected**: besides alerting and blocking entries, it shrinks the app's
-   stops to the broker's size so they never over-cover, and entries stay blocked until the trader clicks
-   "Ack guard".
+   stops' share count to the broker's size (the stop price doesn't move) so a stop never sells more than is
+   held, and entries stay blocked until the trader clicks "Seen guard alert: unblock entries".
 5. **Guard confirmation**: a mismatch must persist for 2 checks and 1 second before the guard acts, so a fill
    that is still in flight isn't mistaken for an outside trade.
-6. **Kill** measures unrealized loss at the bid (long) or ask (short).
-7. **On-screen entry buttons** ask for a confirmation click, keeping risk-increasing actions at two steps.
-8. **Position found after restart with no app stop**: the app does not invent a stop. It alerts and blocks
+6. **Open risk** used in the budget checks includes entry orders still working (remaining shares ×
+   |cap − stop|), so two quick entries on different tickers can't both spend the same budget.
+7. **Kill** measures unrealized loss at the bid (long) or ask (short).
+8. **On-screen entry buttons** ask for a confirmation click, keeping risk-increasing actions at two steps.
+9. **Position found after restart with no app stop**: the app does not invent a stop. It alerts and blocks
    entries; the first stop key or click places the stop.

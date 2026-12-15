@@ -177,10 +177,13 @@ class RiskEngine:
         return self.limits.daily_max_loss - self.daily_loss() - self.open_risk()
 
     # ------------------------------------------------------------ entry check
-    def check_entry(self, symbol: str, per_share_risk: Decimal, big: bool, today: dt.date):
+    def check_entry(self, symbol: str, per_share_risk: Decimal, big: bool, today: dt.date,
+                    risk_cap: Decimal | None = None):
         """Returns (shares, size_reduced, trade_risk_dollars) or a Rejection.
 
         per_share_risk is |entry cap - risk level| (SPEC §4); sizing at the cap keeps the worst fill in budget.
+        risk_cap lowers the trade's risk amount; adds to a position use it for the part of the trade's risk
+        not already used by the shares held.
         """
         self._roll(today)
         if not self.healthy:
@@ -196,6 +199,8 @@ class RiskEngine:
             return Rejection("risk per share must be positive")
         lim = self.limits
         trade_risk = lim.big_risk if big else lim.normal_risk
+        if risk_cap is not None:
+            trade_risk = min(trade_risk, max(ZERO, D(risk_cap)))
         want = math.floor(trade_risk / ps)
         budget = min(trade_risk, self.ticker_remaining(symbol), self.daily_remaining())
         shares = max(0, min(want, math.floor(budget / ps))) if budget > 0 else 0

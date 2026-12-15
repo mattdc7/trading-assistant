@@ -135,6 +135,7 @@ class Engine:
         self._ids = itertools.count(1)
         self.listeners: list[Callable[[str | None], None]] = []
         self._queue: list = []
+        self._open_risk_sent: dict[str, Decimal] = {}
         self._depth = 0                     # >0 while handling an event or talking to the broker
         broker.set_listener(self.on_event)
 
@@ -232,6 +233,7 @@ class Engine:
                 self.alert("critical", None, "broker disconnected: new entries blocked; broker stops stay in place")
         if sym:
             self._drive(sym)
+            self._update_open_risk(sym)
             if isinstance(ev, (OrderUpdate, FillEvent, OrderError)) and not self._queue:
                 self.guard_check(sym)       # only once every queued broker event has been applied
         self._notify(sym)
@@ -277,7 +279,9 @@ class Engine:
             t.status = OrderStatus.REJECTED
             if t.role is Role.ENTRY:
                 self._entry_done(sym)
-        level = "critical" if t.role is not Role.ENTRY else "warn"
+        # A rejected modify leaves the previous order working unchanged, which is safe: warn so the trader
+        # can retry. A protective order that failed to place, or a failed cancel, is critical.
+        level = "warn" if (t.role is Role.ENTRY or ev.request == "modify") else "critical"
         self.alert(level, sym, f"{ev.request} rejected for {t.origin or t.role.value}: {ev.message}")
         return sym
 
@@ -297,6 +301,9 @@ class Engine:
             if not tr.r_locked:
                 tr.r = abs(tr.avg - tr.risk_level)
                 self._set_default_target(tr)
+            elif tr.target_r is not None and tr.r:
+                # an add moves the average entry; R per share stays locked from the original entry
+                tr.target_price = tr.avg + tr.side.sign * tr.target_r * tr.r
             self.store.log(f.ts, sym, "fill", {"role": "entry", "qty": f.qty, "px": str(f.price)})
         else:
             qty = min(f.qty, tr.held)
@@ -329,6 +336,7 @@ class Engine:
         tr.closed = True
         self._save(tr)
         self.risk.record_closed_trade(sym, tr.realized, self.today(), self.now())
+        self._open_risk_sent[sym] = ZERO
         self.risk.set_open_risk(sym, ZERO)
         self.journal.append({"symbol": sym, "side": tr.side.value, "shares": tr.entry_filled,
                              "avg": str(tr.avg), "risk_level": str(tr.risk_level), "r": str(tr.r),
@@ -394,6 +402,20 @@ class Engine:
                                                   self._spread_limit(tr.side, stop, q), stop=stop, tif=TIF.GTC,
                                                   outside_rth=True, ref=self._ref(Role.STOP, tr)),
                         "original stop")
+
+    def _update_open_risk(self, sym: str) -> None:
+        """Open risk for the budget checks (SPEC §3): shares x distance to the stop on the losing side, plus
+        the worst case of any entry order still working (its remaining shares x |cap - stop|)."""
+        tr = self.trades.get(sym)
+        led = self._l(sym)
+        amt = ZERO
+        if tr is not None:
+            amt = led.open_risk(tr.side.sign, tr.avg, tr.held, tr.stop_price)
+            for o in led.entry_orders():
+                amt += o.worst_remaining * abs(o.spec.limit - tr.stop_price)
+        if self._open_risk_sent.get(sym) != amt:
+            self._open_risk_sent[sym] = amt
+            self.risk.set_open_risk(sym, amt)
 
     def _main_stop(self, sym: str) -> TrackedOrder | None:
         stops = [o for o in self._l(sym).stops() if o.origin == "original stop"]
@@ -490,7 +512,6 @@ class Engine:
                     self.full_exit(sym, reason="target")
                 else:
                     self.partial_exit(sym, size)
-        self.risk.set_open_risk(sym, led.open_risk(tr.side.sign, tr.avg, tr.held, tr.stop_price))
 
     def _set_default_target(self, tr: Trade) -> None:
         if tr.target_r is None and tr.target_price is None:
@@ -508,7 +529,12 @@ class Engine:
         m = self._m(sym)
         u = self._u(sym)
         acct = self.broker.account()
-        return plan_entry(cfg=self.cfg, symbol=sym, side=side, big=big, quote=m.quote,
+        tr = self.trades.get(sym)
+        add_to = None
+        if tr is not None and tr.held > 0 and tr.side is side:
+            add_to = (tr.stop_price, tr.held, tr.avg)
+            big = tr.big                                 # an add uses that trade's risk amount
+        return plan_entry(cfg=self.cfg, symbol=sym, side=side, big=big, quote=m.quote, add_to=add_to,
                           trader_level=u.trader_level, ref_high=m.reference_high, ref_low=m.reference_low,
                           risk=self.risk, today=self.today(), buying_power=acct.buying_power,
                           entry_pending=bool(self._l(sym).entry_orders()), guard_blocked=u.guard_block,
@@ -519,19 +545,28 @@ class Engine:
         """Entry key (SPEC §5.1). Returns the EntryPreview that was sent, or a Rejection."""
         if self._l(sym).entry_orders():
             return Rejection("an entry is already pending on this ticker")
-        if sym in self.trades:
-            return Rejection("a position is already open on this ticker (adding to a position is not supported)")
+        tr = self.trades.get(sym)
+        if tr is not None:
+            if tr.side is not side:
+                return Rejection(f"a {tr.side.value} position is open: close it before going {side.value}")
+            if tr.exit_all:
+                return Rejection("an exit is in progress on this ticker")
+            if tr.no_auto_stop or self._main_stop(sym) is None:
+                return Rejection("the position has no working stop to size an add against")
         if self.clock.session(self.now()) is Session.OVERNIGHT and not self.broker.overnight_eligible(sym):
             return Rejection("overnight: this ticker is not eligible for IBKR overnight trading")
         p = self.preview(sym, side, big)
         if isinstance(p, Rejection):
-            self.alert("warn", sym, f"entry blocked: {p.reason}")
+            self.alert("warn", sym, f"{'add' if tr else 'entry'} blocked: {p.reason}")
             self._notify(sym)
             return p
-        tid = f"{sym}-{int(self.now())}-{next(self._ids)}"
-        tr = Trade(tid, sym, side, p.risk_level, p.risk_level, big=big, opened_ts=self.now())
-        tr.target_size = self._u(sym).target_size
-        self.trades[sym] = tr
+        if tr is None:
+            tid = f"{sym}-{int(self.now())}-{next(self._ids)}"
+            tr = Trade(tid, sym, side, p.risk_level, p.risk_level, big=big, opened_ts=self.now())
+            tr.target_size = self._u(sym).target_size
+            self.trades[sym] = tr
+        else:
+            p.warnings.append(f"adding {p.shares} to {tr.held} at stop {tr.stop_price}")
         self._save(tr)
         self.risk.record_costs(sym, entries=1)
         tif = TIF.IOC if str(self.cfg.get("entry", {}).get("tif", "IOC")) == "IOC" else TIF.DAY
@@ -542,6 +577,7 @@ class Engine:
                                                   "level": str(p.risk_level), "auto": p.auto_level})
         self._u(sym).trader_level = None
         self._drive(sym)
+        self._update_open_risk(sym)
         self._notify(sym)
         return p
 
@@ -614,6 +650,7 @@ class Engine:
         tr.stop_price = price
         self._modify(main, _replace(main.spec, stop=price, limit=self._spread_limit(tr.side, price, q)))
         self._save(tr)
+        self._update_open_risk(sym)
         self._notify(sym)
         return None
 
@@ -875,12 +912,12 @@ class Engine:
                 "exit_all": tr.exit_all,
                 "r_lines": {f"{k}R": f(tr.avg + tr.side.sign * k * tr.r) for k in (1, 2, 3)} if tr.r else {},
             }
-        if not tr:
-            for side in (Side.LONG, Side.SHORT):
+        for side in ((Side.LONG, Side.SHORT) if not tr else (tr.side,)):
+            if True:
                 p = self.preview(sym, side)
                 if isinstance(p, EntryPreview):
                     out.setdefault("previews", {})[side.value] = {
-                        "level": f(p.risk_level), "cap": f(p.cap), "shares": p.shares,
+                        "add": tr is not None, "level": f(p.risk_level), "cap": f(p.cap), "shares": p.shares,
                         "risk": f(p.risk_dollars), "auto": p.auto_level, "warnings": p.warnings,
                         "r_lines": {k: f(v) for k, v in p.r_lines.items()}}
                 else:

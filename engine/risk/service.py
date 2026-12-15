@@ -30,7 +30,9 @@ def _dispatch(engine: RiskEngine, op: str, a: dict):
         lim = engine.start_day(day(), D(a["net_liq"]))
         return {k: str(v) for k, v in lim.__dict__.items()}
     if op == "check_entry":
-        r = engine.check_entry(a["symbol"], D(a["per_share"]), bool(a["big"]), day())
+        cap = a.get("risk_cap")
+        r = engine.check_entry(a["symbol"], D(a["per_share"]), bool(a["big"]), day(),
+                               D(cap) if cap is not None else None)
         if isinstance(r, Rejection):
             return {"rejected": r.reason}
         shares, reduced, risk = r
@@ -99,8 +101,8 @@ class LocalRiskClient:
     def limits(self) -> Limits:
         return self.engine.limits
 
-    def check_entry(self, symbol, per_share, big, today):
-        return self.engine.check_entry(symbol, per_share, big, today)
+    def check_entry(self, symbol, per_share, big, today, risk_cap=None):
+        return self.engine.check_entry(symbol, per_share, big, today, risk_cap)
 
     def set_open_risk(self, symbol, amount):
         self.engine.set_open_risk(symbol, amount)
@@ -208,12 +210,12 @@ class RemoteRiskClient:
                 raise
         return self._last_limits     # kill keeps working on the last known limits
 
-    def check_entry(self, symbol, per_share, big, today):
+    def check_entry(self, symbol, per_share, big, today, risk_cap=None):
         try:
             if not self._flush():
                 return Rejection("risk engine has undelivered loss reports: entries blocked")
             r = self._call("check_entry", symbol=symbol, per_share=str(per_share), big=big,
-                           today=today.isoformat())
+                           today=today.isoformat(), risk_cap=None if risk_cap is None else str(risk_cap))
         except Exception as e:
             return Rejection(f"risk engine unreachable ({e.__class__.__name__}): entries blocked")
         if "rejected" in r:
