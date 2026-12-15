@@ -1,0 +1,261 @@
+"""IBKR adapter over ib_async, PAPER ONLY (SPEC §0.2, §13).
+
+Safety:
+- Refuses to run unless every managed account id starts with a paper prefix (DU..., DF...). There is no
+  setting that allows a live account: going live is a deliberate code change after the §15 go-live gate.
+- Every order carries an orderRef tag ("ta:<role>:<trade>:<side>:<level>") so a restart can re-adopt it.
+
+Items marked [VERIFY] are untested assumptions about IBKR behaviour; the scripts in verification/ test
+them on the paper account and record results in docs/verification.md.
+
+This adapter has NOT been run against IB Gateway from the build environment (no gateway there).
+Run `python -m verification.v00_connect` first.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+from decimal import Decimal
+
+from ib_async import IB, LimitOrder, Stock, StopLimitOrder
+from ib_async import Order as IBOrder
+
+from ..models import ZERO, Action, BrokerOrder, D, Fill, OrderSpec, OrderStatus, OrderType, Quote, TIF
+from .base import (AccountSnapshot, BrokerAdapter, BrokerPosition, CommissionEvent, ConnectionEvent, FillEvent, OrderError,
+                   OrderUpdate, QuoteEvent, TradeEvent)
+
+log = logging.getLogger(__name__)
+
+
+class NotPaperAccount(RuntimeError):
+    pass
+
+
+# ------------------------------------------------------------------ pure mapping helpers (unit-tested)
+def check_paper_accounts(accounts: list[str], prefixes) -> None:
+    if not accounts:
+        raise NotPaperAccount("IBKR reported no managed accounts")
+    bad = [a for a in accounts if not any(a.startswith(p) for p in prefixes)]
+    if bad:
+        raise NotPaperAccount(f"refusing to trade: non-paper account(s) {bad}. This build is paper-only.")
+
+
+def to_ib_order(spec: OrderSpec, trigger_method: int) -> IBOrder:
+    if spec.order_type is OrderType.STP_LMT:
+        o = StopLimitOrder(spec.action.value, spec.qty, float(spec.limit), float(spec.stop))
+        o.triggerMethod = trigger_method                 # 1 = double bid/ask [VERIFY in extended hours]
+    else:
+        o = LimitOrder(spec.action.value, spec.qty, float(spec.limit))
+    o.tif = spec.tif.value
+    o.outsideRth = spec.outside_rth
+    o.orderRef = spec.ref
+    return o
+
+
+def apply_spec(o: IBOrder, spec: OrderSpec, trigger_method: int) -> IBOrder:
+    """Modify in place (IBKR modifies by re-sending the same orderId)."""
+    o.totalQuantity = spec.qty
+    o.lmtPrice = float(spec.limit)
+    if spec.order_type is OrderType.STP_LMT:
+        o.orderType = "STP LMT"
+        o.auxPrice = float(spec.stop)
+        o.triggerMethod = trigger_method
+    else:
+        o.orderType = "LMT"                              # fallback B: stop-limit -> plain limit [VERIFY allowed]
+        o.auxPrice = 0.0
+    return o
+
+
+def map_status(ib_status: str, order_type: str, submitted_means_triggered: bool) -> OrderStatus:
+    if ib_status in ("PendingSubmit", "ApiPending"):
+        return OrderStatus.PENDING_SUBMIT
+    if ib_status == "PreSubmitted":
+        return OrderStatus.WORKING
+    if ib_status == "Submitted":
+        # [VERIFY] For IBKR-simulated stop-limits (always the case on paper), the order sits in PreSubmitted
+        # until it triggers, then becomes Submitted. Exchange-native stops are Submitted while untriggered.
+        if order_type == "STP LMT" and submitted_means_triggered:
+            return OrderStatus.TRIGGERED
+        return OrderStatus.WORKING
+    if ib_status == "Filled":
+        return OrderStatus.FILLED
+    if ib_status in ("Cancelled", "ApiCancelled", "PendingCancel"):
+        return OrderStatus.CANCELLED if ib_status != "PendingCancel" else OrderStatus.WORKING
+    if ib_status == "Inactive":
+        return OrderStatus.REJECTED
+    return OrderStatus.WORKING
+
+
+def spec_from_ib(symbol: str, o: IBOrder) -> OrderSpec:
+    ot = OrderType.STP_LMT if o.orderType == "STP LMT" else OrderType.LMT
+    return OrderSpec(symbol, Action(o.action), int(o.totalQuantity), ot, D(o.lmtPrice),
+                     stop=D(o.auxPrice) if ot is OrderType.STP_LMT else None,
+                     tif=TIF(o.tif) if o.tif in ("IOC", "DAY", "GTC") else TIF.DAY,
+                     outside_rth=bool(o.outsideRth), ref=o.orderRef or "")
+
+
+# ------------------------------------------------------------------ adapter
+class IBKRPaperAdapter(BrokerAdapter):
+    def __init__(self, cfg):
+        self.cfg = cfg
+        k = cfg.broker.ibkr
+        self.host, self.port, self.client_id = k.host, int(k.port), int(k.client_id)
+        self.prefixes = list(k.paper_account_prefixes)
+        self.trigger_method = int(k.stop_trigger_method)
+        self.submitted_means_triggered = bool(k.get("submitted_means_triggered", True))
+        self.ib = IB()
+        self._listener = None
+        self._trades: dict[int, object] = {}             # orderId -> ib_async Trade
+        self._last_request: dict[int, str] = {}
+        self._tickers: dict[str, object] = {}
+        self._contracts: dict[str, Stock] = {}
+        self._account = ""
+        self._seen_exec: set[str] = set()
+
+    # ---------------------------------------------------------- connection
+    async def connect(self) -> None:
+        await self.ib.connectAsync(self.host, self.port, clientId=self.client_id, timeout=10)
+        accounts = self.ib.managedAccounts()
+        try:
+            check_paper_accounts(accounts, self.prefixes)
+        except NotPaperAccount:
+            self.ib.disconnect()
+            raise
+        self._account = accounts[0]
+        ib = self.ib
+        ib.orderStatusEvent += self._on_order_status
+        ib.openOrderEvent += self._on_order_status
+        ib.execDetailsEvent += self._on_exec
+        ib.commissionReportEvent += self._on_commission
+        ib.errorEvent += self._on_error
+        ib.disconnectedEvent += lambda: self._emit(ConnectionEvent(False))
+        ib.pendingTickersEvent += self._on_tickers
+        for t in ib.openTrades():
+            self._trades[t.order.orderId] = t
+
+    async def clock_skew_s(self) -> float:
+        """SPEC §14: block trading if the PC clock is more than 1 s off (IBKR server time as reference)."""
+        import time
+        t0 = time.time()
+        server = await self.ib.reqCurrentTimeAsync()
+        t1 = time.time()
+        return abs(server.timestamp() - (t0 + t1) / 2)
+
+    def set_listener(self, fn) -> None:
+        self._listener = fn
+
+    def _emit(self, ev) -> None:
+        if self._listener:
+            try:
+                self._listener(ev)
+            except Exception:                            # never let an engine bug kill the IB event loop
+                log.exception("engine listener failed on %r", ev)
+
+    @property
+    def connected(self) -> bool:
+        return self.ib.isConnected()
+
+    # ---------------------------------------------------------- market data
+    def contract(self, symbol: str) -> Stock:
+        if symbol not in self._contracts:
+            self._contracts[symbol] = Stock(symbol, "SMART", "USD")
+        return self._contracts[symbol]
+
+    def subscribe(self, symbol: str, tick_by_tick: bool = True) -> None:
+        c = self.contract(symbol)
+        self._tickers[symbol] = self.ib.reqMktData(c, genericTickList="236")   # 236 = shortable shares
+        if tick_by_tick:
+            self.ib.reqTickByTickData(c, "AllLast")       # [VERIFY] slot limit for this account
+
+    def _on_tickers(self, tickers) -> None:
+        for t in tickers:
+            sym = t.contract.symbol
+            if t.bid and t.ask and t.bid > 0 and t.ask > 0:
+                self._emit(QuoteEvent(sym, Quote(D(t.bid), D(t.ask), t.time.timestamp() if t.time else 0.0)))
+            for tbt in (t.tickByTicks or []):
+                if hasattr(tbt, "price") and hasattr(tbt, "size"):
+                    self._emit(TradeEvent(sym, tbt.time.timestamp(), D(tbt.price), int(tbt.size)))
+
+    def shortable_shares(self, symbol: str) -> int | None:
+        t = self._tickers.get(symbol)
+        v = getattr(t, "shortableShares", None) if t else None
+        return int(v) if v and v == v else None          # NaN -> unknown -> short blocked
+
+    def overnight_eligible(self, symbol: str) -> bool:
+        return False                                      # [VERIFY] fail closed until eligibility is checked (§13)
+
+    # ---------------------------------------------------------- orders
+    def place(self, spec: OrderSpec) -> int:
+        o = to_ib_order(spec, self.trigger_method)
+        o.account = self._account
+        trade = self.ib.placeOrder(self.contract(spec.symbol), o)
+        oid = trade.order.orderId
+        self._trades[oid] = trade
+        self._last_request[oid] = "place"
+        return oid
+
+    def modify(self, order_id: int, spec: OrderSpec) -> None:
+        trade = self._trades.get(order_id)
+        if trade is None:
+            self._emit(OrderError(order_id, "modify", "unknown order"))
+            return
+        apply_spec(trade.order, spec, self.trigger_method)
+        self._last_request[order_id] = "modify"
+        self.ib.placeOrder(trade.contract, trade.order)
+
+    def cancel(self, order_id: int) -> None:
+        trade = self._trades.get(order_id)
+        if trade is None:
+            self._emit(OrderError(order_id, "cancel", "unknown order"))
+            return
+        self._last_request[order_id] = "cancel"
+        self.ib.cancelOrder(trade.order)
+
+    def _broker_order(self, trade) -> BrokerOrder:
+        o, st = trade.order, trade.orderStatus
+        return BrokerOrder(o.orderId, spec_from_ib(trade.contract.symbol, o),
+                           map_status(st.status, o.orderType, self.submitted_means_triggered),
+                           int(st.filled or 0), D(st.avgFillPrice or 0))
+
+    def _on_order_status(self, trade) -> None:
+        self._trades[trade.order.orderId] = trade
+        self._emit(OrderUpdate(self._broker_order(trade)))
+
+    def _on_exec(self, trade, fill) -> None:
+        if fill.execution.execId in self._seen_exec:
+            return
+        self._seen_exec.add(fill.execution.execId)
+        ex = fill.execution
+        self._emit(FillEvent(Fill(trade.order.orderId, trade.contract.symbol,
+                                  Action.BUY if ex.side == "BOT" else Action.SELL,
+                                  int(ex.shares), D(ex.price), ex.time.timestamp(), ZERO)))
+
+    def _on_commission(self, trade, fill, report) -> None:
+        # Commissions arrive after the fill. They go to the cost ledger only, never to the loss counters.
+        self._emit(CommissionEvent(trade.contract.symbol, D(report.commission or 0)))
+
+    def _on_error(self, req_id: int, code: int, msg: str, contract=None) -> None:
+        if req_id in self._trades:
+            # 2xxx codes are informational warnings (e.g. 2109 outside-RTH notices); don't treat as rejects
+            if 2100 <= code < 2200:
+                return
+            self._emit(OrderError(req_id, self._last_request.get(req_id, "place"), f"{code}: {msg}"))
+
+    # ---------------------------------------------------------- queries
+    def positions(self) -> dict[str, BrokerPosition]:
+        out = {}
+        for p in self.ib.positions(self._account):
+            if p.position:
+                out[p.contract.symbol] = BrokerPosition(p.contract.symbol, int(p.position), D(p.avgCost))
+        return out
+
+    def open_orders(self) -> list[BrokerOrder]:
+        return [self._broker_order(t) for t in self.ib.openTrades()]
+
+    def account(self) -> AccountSnapshot:
+        vals = {v.tag: v.value for v in self.ib.accountValues(self._account) if v.currency in ("USD", "")}
+        bp = D(vals.get("BuyingPower", "0"))
+        # [VERIFY] SPEC wants net liquidation at the previous close. IBKR exposes
+        # PreviousDayEquityWithLoanValue; for a cash/small margin account it should equal prior net liq.
+        prev = vals.get("PreviousDayEquityWithLoanValue") or vals.get("NetLiquidation", "0")
+        return AccountSnapshot(bp, D(prev), [self._account])

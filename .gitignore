@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.jsonl
+ui/node_modules/
+ui/dist/
+config/local.yaml
+.env

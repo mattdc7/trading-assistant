@@ -1,0 +1,106 @@
+"""Swappable broker adapter interface (SPEC §13 'Plan').
+
+Requests return immediately with an order id; the broker's answers arrive later as events through
+the callback given to `set_listener`. The engine never assumes a request worked until an event says so.
+"""
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from decimal import Decimal
+from typing import Callable
+
+from ..models import BrokerOrder, Fill, OrderSpec, Quote
+
+
+# ---------------------------------------------------------------- events
+@dataclass
+class OrderUpdate:
+    order: BrokerOrder              # snapshot after the change
+
+
+@dataclass
+class FillEvent:
+    fill: Fill
+
+
+@dataclass
+class OrderError:
+    order_id: int
+    request: str                    # place | modify | cancel
+    message: str
+
+
+@dataclass
+class CommissionEvent:
+    symbol: str
+    amount: Decimal
+
+
+@dataclass
+class QuoteEvent:
+    symbol: str
+    quote: Quote
+
+
+@dataclass
+class TradeEvent:
+    symbol: str
+    ts: float
+    price: Decimal
+    size: int
+
+
+@dataclass
+class ConnectionEvent:
+    connected: bool
+
+
+@dataclass
+class BrokerPosition:
+    symbol: str
+    qty: int                        # signed: + long, - short
+    avg_cost: Decimal
+
+
+@dataclass
+class AccountSnapshot:
+    buying_power: Decimal
+    net_liq: Decimal
+    accounts: list = field(default_factory=list)
+
+
+Listener = Callable[[object], None]
+
+
+class BrokerAdapter(ABC):
+    @abstractmethod
+    def set_listener(self, fn: Listener) -> None: ...
+
+    @property
+    @abstractmethod
+    def connected(self) -> bool: ...
+
+    @abstractmethod
+    def place(self, spec: OrderSpec) -> int: ...
+
+    @abstractmethod
+    def modify(self, order_id: int, spec: OrderSpec) -> None: ...
+
+    @abstractmethod
+    def cancel(self, order_id: int) -> None: ...
+
+    @abstractmethod
+    def positions(self) -> dict[str, BrokerPosition]: ...
+
+    @abstractmethod
+    def open_orders(self) -> list[BrokerOrder]: ...
+
+    @abstractmethod
+    def account(self) -> AccountSnapshot: ...
+
+    @abstractmethod
+    def shortable_shares(self, symbol: str) -> int | None: ...
+
+    def overnight_eligible(self, symbol: str) -> bool:      # SPEC §5.4a
+        return False

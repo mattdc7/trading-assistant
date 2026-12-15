@@ -1,0 +1,4 @@
+ib_async>=2.0
+PyYAML>=6.0
+websockets>=13
+pytest>=8

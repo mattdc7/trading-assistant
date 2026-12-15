@@ -1,0 +1,80 @@
+# Trading Assistant configuration (SPEC v1.4).
+# Every number the app uses lives here (SPEC §0.3). Defaults match the spec.
+# Items tagged PLACEHOLDER in the spec are marked the same way here.
+
+broker:
+  mode: sim                 # sim | ibkr_paper   (live is deliberately not an option, SPEC §0.2 / §15 go-live gate)
+  ibkr:
+    host: 127.0.0.1
+    port: 4002              # IB Gateway paper port (TWS paper is 7497)
+    client_id: 17
+    # The adapter refuses to trade unless every managed account id starts with one of these prefixes.
+    paper_account_prefixes: ["DU", "DF"]
+    stop_trigger_method: 1  # 1 = double bid/ask (SPEC §6.3)  [VERIFY in extended hours]
+  sim:
+    stop_trigger_count: 2   # consecutive bid/ask quotes through the stop needed to trigger (double bid/ask)
+    buying_power: 8000.00
+    net_liq_previous_close: 2000.00
+
+risk:
+  starting_sizing_balance: 2000.00
+  floor_balance: 2000.00          # below this, sizing balance follows the actual balance
+  high_water_trigger: 3000.00     # once reached, the step-down table applies
+  step: 250.00
+  pct:
+    daily_max_loss: 0.025
+    ticker_daily_max_loss: 0.005
+    normal_trade_risk: 0.001
+    big_trade_risk: 0.002
+    per_trade_kill: 0.0025
+  state_db: data/risk_state.sqlite
+  service:
+    host: 127.0.0.1
+    port: 8765
+    timeout_s: 0.5                # no answer within this => fail closed (no new entries)
+
+sizing:
+  entry_cap_spread_mult: 2        # cap = ask + 2 x spread (long), bid - 2 x spread (short)
+  min_stop_distance: 0.03         # PLACEHOLDER: max(0.03, 2 x spread)
+  min_stop_spread_mult: 2
+  auto_stop_near_extreme_pct: 0.10  # SPEC §5.1a
+
+stops:
+  limit_spread_mult: 2            # stop-limit limit = 2 x spread beyond the stop
+  slide_step_r: 0.5               # G key slides by 0.5R
+  # Exit method (SPEC §6.5): A = exit by modifying the stop, B = modify to plain limit, C = send exit then reduce stop.
+  exit_method: A
+  modify_latency_budget_ms: 100   # PLACEHOLDER: switch to fallback B if A is slower than a fresh order by more than this
+
+targets:
+  default_r: 2
+  default_size: 1.0               # 100%
+
+keys:
+  debounce_ms: 150                # PLACEHOLDER
+
+guard:
+  interval_s: 1.0
+  confirm_checks: 2               # a mismatch must be seen this many times...
+  confirm_s: 1.0                  # ...over at least this long before the guard acts (lets in-flight events land)
+
+sessions:
+  premarket_start: "04:00"
+  regular_start: "09:30"
+  regular_end: "16:00"
+  afterhours_end: "20:00"
+  overnight_ibkr_end: "03:50"
+  lockout_reset: "00:00"
+
+charts:
+  history_requests_per_minute: 6
+  reversion_tiers: [0.10, 0.20, 0.30, 0.40, 0.50, 0.60]
+
+ops:
+  max_clock_skew_s: 1.0           # PLACEHOLDER
+  min_system_drive_free_pct: 0.20
+
+demo:
+  ticker: DEMO
+  start_price: 4.00
+  seed: 7

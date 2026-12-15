@@ -1,0 +1,9 @@
+[project]
+name = "trading-assistant"
+version = "0.1.0"
+description = "Trading assistant engine (SPEC v1.4), Phase 1"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["ignore::pytest.PytestUnraisableExceptionWarning"]

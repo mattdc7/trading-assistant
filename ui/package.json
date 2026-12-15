@@ -1,0 +1,22 @@
+{
+  "name": "trading-assistant-ui",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Desktop shell and charts for the Trading Assistant engine (SPEC §7)",
+  "main": "electron/main.js",
+  "scripts": {
+    "build": "esbuild src/app.ts --bundle --format=iife --target=chrome120 --outfile=dist/app.js",
+    "typecheck": "tsc --noEmit",
+    "test": "esbuild src/keys.test.ts --bundle --platform=node --format=esm --outfile=dist/keys.test.mjs && node --test dist/keys.test.mjs",
+    "start": "npm run build && electron ."
+  },
+  "dependencies": {
+    "lightweight-charts": "^5.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "electron": "^39.0.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.9.0"
+  }
+}

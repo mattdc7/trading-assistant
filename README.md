@@ -1,0 +1,82 @@
+# Trading Assistant
+
+Built from [docs/SPEC.md](docs/SPEC.md) (v1.4). **Status: Phase 1 code complete in simulation. Not yet run against IBKR paper.**
+
+The trader makes the calls (ticker, direction, risk level, timing). The app sizes the trade, places the
+orders, protects the position, enforces the loss limits, and exits on command or by rule.
+
+## Safety
+
+- **Paper only.** `broker.mode` accepts `sim` or `ibkr_paper`. The IBKR adapter refuses to trade unless every
+  account IBKR reports starts with `DU`/`DF` (paper). Going live is a deliberate code change after the
+  go-live gate in SPEC §15, not a setting.
+- **Order Safety Invariant (§6.1)** is enforced in one place (`engine/orders/ledger.py`): the engine never
+  adds exit quantity while any request on that ticker is unconfirmed, and counts an unconfirmed modify at its
+  larger size. A randomized test runs 300 interleavings of trader actions, price moves and broker timing and
+  checks the broker's own state after every step: no position ever crosses zero and live exit quantity never
+  exceeds shares held.
+- **Fail closed.** Risk Engine unreachable or its state unreadable → no new entries. Broker disconnected →
+  no new entries until it reconnects and reconciles. Stops stay at the broker throughout.
+
+## Run it
+
+```bash
+pip install -r requirements.txt
+python -m pytest                       # 346 tests (SPEC §15 acceptance tests that belong to Phase 1, plus more)
+
+# Demo: simulated broker and synthetic prices, nothing reaches IBKR
+python -m engine.main --demo
+cd ui && npm install && npm start      # Electron window; or `npm run build` and open ui/index.html
+```
+
+IBKR paper (IB Gateway paper running, API on port 4002):
+
+```bash
+python -m engine.risk.service          # Risk Engine, its own process (SPEC §3, §14)
+python -m verification.run connect     # then the SPEC §16 tests; see docs/verification.md
+# set broker.mode: ibkr_paper in a config override, then:
+python -m engine.main --config config/local.yaml --symbol F
+```
+
+## Layout
+
+| Path | What |
+|---|---|
+| `config/default.yaml` | Every number in the spec, with the spec's default (§0.3) |
+| `engine/risk/` | Risk Engine: sizing balance, loss counters, open-risk budget, lockouts, SQLite persistence, TCP service + fail-closed client |
+| `engine/sizing.py` | Entry cap, share count, rejects, automatic stop near HOD/LOD (§4, §5.1a) |
+| `engine/app.py` | Order manager, coverage ledger use, exit by modification (A/B), escalation, kill, targets, Position Guard, reconcile on restart/reconnect |
+| `engine/broker/sim.py` | Simulated broker: top-of-book fills, double bid/ask stop trigger, partial fills, injected rejects, disconnects and races |
+| `engine/broker/ibkr.py` | IBKR paper adapter (ib_async) |
+| `engine/market/state.py` | Session highs/lows, reference high/low, VWAP re-anchored per session, 5-sec and 1-min bars |
+| `verification/run.py` | SPEC §16 paper tests 0–7; results append to `docs/verification.md` |
+| `ui/` | Electron shell, Lightweight Charts, hotkey router (debounce, no auto-repeat, A-chords) |
+
+## Phase 1 scope (SPEC §15) and what's left
+
+Done: Risk Engine, sizing, order manager, coverage ledger, Position Guard, simulated broker, IBKR paper adapter,
+one ticker with 1-min and 5-sec charts, entry and close keys, the stop keys (B, 1/2/3, G, level keys,
+Ctrl+click), partial exits, the default 2R target, Esc and Ctrl+X.
+
+Not yet done:
+- **Run on IBKR paper.** Nothing here has talked to IB Gateway; the §16 scripts are written but unrun.
+- Exit fallback C (§6.5) and the 20:00 cancel of conditional entries (Phase 3).
+- Paper-mode offer after a daily lockout (§3), dragging the stop line, timeframe switching.
+- Phases 2–6.
+
+## Decisions made where the spec was silent
+
+1. **Minimum stop distance** is measured from the current bid/ask (the touch), not the entry cap. Stricter.
+2. **Partial exit (§6.5)**: the new stop for the remaining shares is placed once the broker confirms the
+   reduced exit order, not before. Placing it earlier can over-cover if the modify is rejected (rule 5:
+   the invariant wins). The remaining shares are unprotected for one round trip, as the spec already accepts.
+3. **Adding to an open position** is blocked (the spec doesn't describe it; R is locked at entry).
+4. **Position Guard, smaller than expected**: besides alerting and blocking entries, it shrinks the app's
+   stops to the broker's size so they never over-cover, and entries stay blocked until the trader clicks
+   "Ack guard".
+5. **Guard confirmation**: a mismatch must persist for 2 checks and 1 second before the guard acts, so a fill
+   that is still in flight isn't mistaken for an outside trade.
+6. **Kill** measures unrealized loss at the bid (long) or ask (short).
+7. **On-screen entry buttons** ask for a confirmation click, keeping risk-increasing actions at two steps.
+8. **Position found after restart with no app stop**: the app does not invent a stop. It alerts and blocks
+   entries; the first stop key or click places the stop.

@@ -1,0 +1,899 @@
+"""Engine: order manager, exit engine and Position Guard (SPEC §5, §6).
+
+Single-threaded and event-driven: the broker adapter calls `on_event`, the UI calls the command
+methods, and a 1-second `tick()` runs the Position Guard. Every handler ends with `_drive(symbol)`,
+which moves a ticker's orders toward the state they should be in without ever breaking the
+Order Safety Invariant (SPEC §6.1): reduce or cancel first, then add, and never add while a request
+on that ticker is unconfirmed.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import itertools
+import json
+import sqlite3
+import time
+from dataclasses import asdict, dataclass, field
+from decimal import ROUND_HALF_UP, Decimal
+from pathlib import Path
+from typing import Callable
+
+from .broker.base import (BrokerAdapter, CommissionEvent, ConnectionEvent, FillEvent, OrderError, OrderUpdate, QuoteEvent,
+                          TradeEvent)
+from .market.state import TickerState
+from .models import (ZERO, Action, Alert, D, EntryPreview, OrderSpec, OrderStatus, OrderType, Quote, Rejection,
+                     Role, Side, TIF)
+from .orders.ledger import SymbolLedger, TrackedOrder
+from .sessions import Session, SessionClock
+from .sizing import min_stop_distance, plan_entry
+
+REF_PREFIX = "ta"
+
+
+# ====================================================================== state
+@dataclass
+class Trade:
+    trade_id: str
+    symbol: str
+    side: Side
+    risk_level: Decimal                 # original risk level (R is measured from it)
+    stop_price: Decimal                 # current price of the main stop
+    big: bool = False
+    held: int = 0
+    avg: Decimal = ZERO
+    r: Decimal | None = None            # R per share, locked when the entry order is done
+    r_locked: bool = False
+    realized: Decimal = ZERO            # P&L of exits so far, before commissions
+    entry_filled: int = 0
+    target_r: Decimal | None = None
+    target_price: Decimal | None = None
+    target_size: Decimal = Decimal(1)
+    exit_all: bool = False              # full exit in progress
+    exit_reason: str = ""
+    kill_fired: bool = False
+    exit_backlog: int = 0               # shares owed an immediate exit after a cancel/replace
+    adopted: bool = False               # rebuilt from the broker (restart or guard)
+    no_auto_stop: bool = False          # adopted with no known level: the trader must set the stop
+    closed: bool = False
+    opened_ts: float = 0.0
+
+    def to_json(self) -> dict:
+        d = asdict(self)
+        return {k: (str(v) if isinstance(v, Decimal) else (v.value if isinstance(v, Side) else v))
+                for k, v in d.items()}
+
+    @classmethod
+    def from_json(cls, d: dict) -> "Trade":
+        dec = {"risk_level", "stop_price", "avg", "r", "realized", "target_r", "target_price", "target_size"}
+        kw = {k: (D(v) if k in dec and v is not None else v) for k, v in d.items()}
+        kw["side"] = Side(kw["side"])
+        return cls(**kw)
+
+
+@dataclass
+class TickerUI:
+    trader_level: Decimal | None = None
+    target_size: Decimal = Decimal(1)
+    guard_block: str | None = None
+    guard_strikes: int = 0
+    guard_sticky: bool = False
+    guard_first_seen: float = 0.0
+    preview: object = None
+
+
+class EngineStore:
+    """Trade journal state on disk (SQLite WAL), so a restart can reconcile (SPEC §14 Operations)."""
+
+    def __init__(self, path: str | Path):
+        self.path = str(path)
+        if self.path != ":memory:":
+            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("CREATE TABLE IF NOT EXISTS trades (trade_id TEXT PRIMARY KEY, symbol TEXT, "
+                        "closed INTEGER, body TEXT)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS events (ts REAL, symbol TEXT, kind TEXT, body TEXT)")
+
+    def save_trade(self, t: Trade) -> None:
+        self.db.execute("INSERT INTO trades VALUES (?,?,?,?) ON CONFLICT(trade_id) DO UPDATE SET "
+                        "closed=excluded.closed, body=excluded.body",
+                        (t.trade_id, t.symbol, int(t.closed), json.dumps(t.to_json())))
+
+    def open_trades(self) -> dict[str, Trade]:
+        rows = self.db.execute("SELECT body FROM trades WHERE closed = 0").fetchall()
+        out = {}
+        for (body,) in rows:
+            t = Trade.from_json(json.loads(body))
+            out[t.symbol] = t
+        return out
+
+    def log(self, ts: float, symbol: str | None, kind: str, body: dict) -> None:
+        self.db.execute("INSERT INTO events VALUES (?,?,?,?)", (ts, symbol, kind, json.dumps(body, default=str)))
+
+
+def round_half_up(x: Decimal) -> int:
+    return int(x.to_integral_value(rounding=ROUND_HALF_UP))
+
+
+# ====================================================================== engine
+class Engine:
+    def __init__(self, cfg, broker: BrokerAdapter, risk, store: EngineStore | None = None,
+                 now: Callable[[], float] = time.time):
+        self.cfg = cfg
+        self.broker = broker
+        self.risk = risk
+        self.store = store or EngineStore(":memory:")
+        self.now = now
+        self.clock = SessionClock(cfg)
+        self.markets: dict[str, TickerState] = {}
+        self.ledgers: dict[str, SymbolLedger] = {}
+        self.trades: dict[str, Trade] = {}
+        self.ui: dict[str, TickerUI] = {}
+        self.alerts: list[Alert] = []
+        self.journal: list[dict] = []
+        self.ready = False                  # connected and reconciled
+        self._ids = itertools.count(1)
+        self.listeners: list[Callable[[str | None], None]] = []
+        self._queue: list = []
+        self._depth = 0                     # >0 while handling an event or talking to the broker
+        broker.set_listener(self.on_event)
+
+    # ------------------------------------------------------------------ helpers
+    def today(self) -> dt.date:
+        return self.clock.risk_day(self.now())
+
+    def _m(self, sym: str) -> TickerState:
+        if sym not in self.markets:
+            self.markets[sym] = TickerState(sym, self.clock)
+        return self.markets[sym]
+
+    def _l(self, sym: str) -> SymbolLedger:
+        return self.ledgers.setdefault(sym, SymbolLedger(sym))
+
+    def _u(self, sym: str) -> TickerUI:
+        return self.ui.setdefault(sym, TickerUI(target_size=D(self.cfg.targets.default_size)))
+
+    def alert(self, level: str, sym: str | None, text: str) -> None:
+        a = Alert(level, sym, text, self.now())
+        self.alerts.append(a)
+        del self.alerts[:-200]
+        self.store.log(a.ts, sym, "alert", {"level": level, "text": text})
+
+    def _notify(self, sym: str | None) -> None:
+        for fn in self.listeners:
+            fn(sym)
+
+    def quote(self, sym: str) -> Quote | None:
+        return self._m(sym).quote
+
+    def _spread_limit(self, side: Side, stop: Decimal, q: Quote | None) -> Decimal:
+        spread = q.spread if q else ZERO
+        lim = stop - side.sign * D(self.cfg.stops.limit_spread_mult) * spread
+        return max(lim, Decimal("0.01"))
+
+    def _ref(self, role: Role, t: Trade) -> str:
+        return f"{REF_PREFIX}:{role.value}:{t.trade_id}:{t.side.value}:{t.risk_level}"
+
+    def _save(self, t: Trade) -> None:
+        self.store.save_trade(t)
+
+    # ------------------------------------------------------------------ broker events
+    def on_event(self, ev) -> None:
+        """Broker events are queued and handled one at a time, never inside another handler or inside a
+        broker request. So an order is always in the ledger before any answer about it is processed."""
+        self._queue.append(ev)
+        if self._depth == 0:
+            self._drain()
+
+    def _drain(self) -> None:
+        self._depth += 1
+        try:
+            while self._queue:
+                self._handle(self._queue.pop(0))
+        finally:
+            self._depth -= 1
+
+    def _call_broker(self, fn, *args):
+        self._depth += 1
+        try:
+            return fn(*args)
+        finally:
+            self._depth -= 1
+
+    def _after_call(self) -> None:
+        if self._depth == 0 and self._queue:
+            self._drain()
+
+    def _handle(self, ev) -> None:
+        sym = None
+        if isinstance(ev, QuoteEvent):
+            sym = ev.symbol
+            self._m(sym).on_quote(ev.quote)
+            self._on_quote(sym)
+        elif isinstance(ev, TradeEvent):
+            sym = ev.symbol
+            self._m(sym).on_trade(ev.ts, ev.price, ev.size)
+        elif isinstance(ev, OrderUpdate):
+            sym = ev.order.spec.symbol
+            self._on_order_update(ev)
+        elif isinstance(ev, FillEvent):
+            sym = ev.fill.symbol
+            self._on_fill(ev)
+        elif isinstance(ev, OrderError):
+            sym = self._on_error(ev)
+        elif isinstance(ev, CommissionEvent):
+            self.risk.record_costs(ev.symbol, commissions=ev.amount)    # cost ledger only (SPEC §3)
+        elif isinstance(ev, ConnectionEvent):
+            if ev.connected:
+                self.alert("info", None, "broker reconnected: reconciling before entries unlock")
+                self.reconcile()
+            else:
+                self.ready = False
+                self.alert("critical", None, "broker disconnected: new entries blocked; broker stops stay in place")
+        if sym:
+            self._drive(sym)
+            if isinstance(ev, (OrderUpdate, FillEvent, OrderError)) and not self._queue:
+                self.guard_check(sym)       # only once every queued broker event has been applied
+        self._notify(sym)
+
+    def _find(self, oid: int) -> tuple[str, TrackedOrder] | tuple[None, None]:
+        for sym, led in self.ledgers.items():
+            if oid in led.orders:
+                return sym, led.orders[oid]
+        return None, None
+
+    def _on_order_update(self, ev: OrderUpdate) -> None:
+        o = ev.order
+        sym, t = self._find(o.order_id)
+        if t is None:
+            return                                   # unknown order: the guard handles it
+        t.status = o.status
+        t.filled = o.filled
+        if o.status is OrderStatus.TRIGGERED:
+            t.triggered = True
+        if t.pending is not None and _same(o.spec, t.pending):
+            t.spec, t.pending = t.pending, None
+        elif not o.status.live:
+            t.pending = None
+        if not o.status.live:
+            t.cancel_sent = False
+        if t.role is Role.ENTRY and not o.status.live:
+            self._entry_done(sym)
+
+    def _on_error(self, ev: OrderError) -> str | None:
+        sym, t = self._find(ev.order_id)
+        if t is None:
+            self.alert("warn", None, f"broker error on unknown order {ev.order_id}: {ev.message}")
+            return None
+        if ev.request in ("modify", "cancel"):
+            t.pending = None
+            t.cancel_sent = False
+            # The broker may have filled or cancelled the order before our request reached it. Ask the
+            # broker what is live rather than retrying blindly; an order it no longer has covers nothing.
+            if not any(b.order_id == t.order_id for b in self.broker.open_orders()):
+                t.status = OrderStatus.CANCELLED if t.status.live else t.status
+                return sym
+        elif ev.request == "place":
+            t.status = OrderStatus.REJECTED
+            if t.role is Role.ENTRY:
+                self._entry_done(sym)
+        level = "critical" if t.role is not Role.ENTRY else "warn"
+        self.alert(level, sym, f"{ev.request} rejected for {t.origin or t.role.value}: {ev.message}")
+        return sym
+
+    def _on_fill(self, ev: FillEvent) -> None:
+        f = ev.fill
+        sym, o = self._find(f.order_id)
+        if o is None:
+            return
+        tr = self.trades.get(sym)
+        if tr is None:
+            return
+        self.risk.record_costs(sym, commissions=f.commission)
+        if o.role is Role.ENTRY:
+            tr.avg = (tr.avg * tr.held + f.price * f.qty) / (tr.held + f.qty)
+            tr.held += f.qty
+            tr.entry_filled += f.qty
+            if not tr.r_locked:
+                tr.r = abs(tr.avg - tr.risk_level)
+                self._set_default_target(tr)
+            self.store.log(f.ts, sym, "fill", {"role": "entry", "qty": f.qty, "px": str(f.price)})
+        else:
+            qty = min(f.qty, tr.held)
+            tr.realized += tr.side.sign * (f.price - tr.avg) * qty
+            tr.held -= qty
+            self.risk.record_costs(sym, exits=1)
+            self.store.log(f.ts, sym, "fill", {"role": o.role.value, "qty": f.qty, "px": str(f.price)})
+            if f.qty > qty:
+                self.alert("critical", sym, f"exit fill of {f.qty} exceeded {qty} held: over-coverage")
+        self._save(tr)
+        if tr.held == 0 and not self._l(sym).entry_orders():
+            self._close_trade(sym)
+
+    def _entry_done(self, sym: str) -> None:
+        tr = self.trades.get(sym)
+        if tr is None:
+            return
+        if tr.held > 0 and not tr.r_locked:
+            tr.r_locked = True
+            tr.r = abs(tr.avg - tr.risk_level)
+            self._set_default_target(tr)
+            self._save(tr)
+        if tr.held == 0 and tr.entry_filled == 0:
+            tr.closed = True                         # entry never filled: nothing to journal as a trade
+            self._save(tr)
+            del self.trades[sym]
+
+    def _close_trade(self, sym: str) -> None:
+        tr = self.trades.pop(sym)
+        tr.closed = True
+        self._save(tr)
+        self.risk.record_closed_trade(sym, tr.realized, self.today(), self.now())
+        self.risk.set_open_risk(sym, ZERO)
+        self.journal.append({"symbol": sym, "side": tr.side.value, "shares": tr.entry_filled,
+                             "avg": str(tr.avg), "risk_level": str(tr.risk_level), "r": str(tr.r),
+                             "realized": str(tr.realized), "reason": tr.exit_reason})
+        self.alert("info", sym, f"trade closed: {tr.realized:+.2f}")
+
+    # ------------------------------------------------------------------ the driver
+    def _drive(self, sym: str) -> None:
+        """Bring a ticker's orders to where they should be, one safe step at a time."""
+        led = self._l(sym)
+        tr = self.trades.get(sym)
+        held = tr.held if tr else 0
+        q = self.quote(sym)
+
+        # 1. Over-coverage: reduce first (SPEC §6.1). Applies even with no trade (held 0).
+        excess = led.covered_worst() - held
+        if excess > 0:
+            for o in sorted(led.exit_orders(), key=lambda o: o.role is Role.EXIT):
+                if excess <= 0:
+                    break
+                if o.busy:
+                    continue
+                cut = min(excess, o.remaining)
+                if cut >= o.remaining:
+                    self._cancel(o)
+                else:
+                    self._modify(o, _replace(o.spec, qty=o.spec.qty - cut))
+                excess -= cut
+            return
+        if tr is None or held == 0:
+            return
+
+        # 2. Full exit in progress: convert every live stop into an immediate exit.
+        if tr.exit_all:
+            for o in led.stops():
+                if not o.busy:
+                    self._make_executable(sym, o)
+        if led.any_busy():
+            return                                     # wait for the broker before adding anything
+        uncovered = held - led.covered_worst()
+        if uncovered <= 0:
+            return
+        if tr.exit_all or tr.exit_backlog > 0:
+            n = uncovered if tr.exit_all else min(uncovered, tr.exit_backlog)
+            if q is None:
+                return
+            px = q.bid if tr.side is Side.LONG else q.ask
+            self._place(sym, Role.EXIT, OrderSpec(sym, tr.side.exit_action, n, OrderType.LMT, px,
+                                                  tif=TIF.DAY, outside_rth=True, ref=self._ref(Role.EXIT, tr)),
+                        "exit")
+            tr.exit_backlog = max(0, tr.exit_backlog - n)
+            return
+        # 3. Protect uncovered shares with the main stop (raise its quantity) or a new one.
+        if tr.no_auto_stop:
+            return
+        main = self._main_stop(sym)
+        if main is not None:
+            self._modify(main, _replace(main.spec, qty=main.spec.qty + uncovered,
+                                        limit=self._spread_limit(tr.side, main.spec.stop, q)))
+        else:
+            stop = tr.stop_price
+            self._place(sym, Role.STOP, OrderSpec(sym, tr.side.exit_action, uncovered, OrderType.STP_LMT,
+                                                  self._spread_limit(tr.side, stop, q), stop=stop, tif=TIF.GTC,
+                                                  outside_rth=True, ref=self._ref(Role.STOP, tr)),
+                        "original stop")
+
+    def _main_stop(self, sym: str) -> TrackedOrder | None:
+        stops = [o for o in self._l(sym).stops() if o.origin == "original stop"]
+        return max(stops, key=lambda o: o.remaining) if stops else None
+
+    # ------------------------------------------------------------------ broker requests
+    def _place(self, sym: str, role: Role, spec: OrderSpec, origin: str) -> TrackedOrder | None:
+        led = self._l(sym)
+        if role is not Role.ENTRY:
+            tr = self.trades.get(sym)
+            held = tr.held if tr else 0
+            if not led.can_add(held, spec.qty):        # last line of defence for SPEC §6.1
+                self.alert("critical", sym, f"blocked {origin}: would exceed shares held")
+                return None
+        oid = self._call_broker(self.broker.place, spec)
+        t = TrackedOrder(oid, role, spec, origin=origin)
+        led.add(t)                                      # registered before any answer is handled
+        self._after_call()
+        return t
+
+    def _modify(self, o: TrackedOrder, spec: OrderSpec) -> None:
+        o.pending = spec
+        self._call_broker(self.broker.modify, o.order_id, spec)
+        self._after_call()
+
+    def _cancel(self, o: TrackedOrder) -> None:
+        o.cancel_sent = True
+        self._call_broker(self.broker.cancel, o.order_id)
+        self._after_call()
+
+    def _make_executable(self, sym: str, o: TrackedOrder, qty: int | None = None) -> None:
+        """SPEC §6.5 exit by modification. Method A: the stop moves so it triggers now and the limit goes
+        to bid/ask. Method B: the order becomes a plain limit at bid/ask."""
+        tr = self.trades[sym]
+        q = self.quote(sym)
+        if q is None:
+            return
+        px = q.bid if tr.side is Side.LONG else q.ask
+        new_qty = o.spec.qty if qty is None else o.filled + qty
+        method = str(self.cfg.stops.exit_method).upper()
+        if method == "B":
+            spec = _replace(o.spec, qty=new_qty, order_type=OrderType.LMT, limit=px, stop=None)
+        else:
+            trigger_now = q.ask if tr.side is Side.LONG else q.bid
+            spec = _replace(o.spec, qty=new_qty, stop=trigger_now, limit=px)
+        o.role = Role.EXIT
+        o.origin = "exit"
+        self._modify(o, spec)
+
+    # ------------------------------------------------------------------ quotes: escalation, kill, targets
+    def _on_quote(self, sym: str) -> None:
+        q = self.quote(sym)
+        tr = self.trades.get(sym)
+        led = self._l(sym)
+        if tr is None or q is None:
+            return
+        # 6.4 escalation: a triggered stop or an exit that the market has run past gets re-priced.
+        for o in led.exit_orders():
+            if o.busy:
+                continue
+            # A stop-limit that hasn't triggered yet is left alone: re-pricing it could restart the
+            # double bid/ask trigger. Once triggered (or once it is a plain limit), chase the bid/ask.
+            executing = o.triggered or (o.role is not Role.STOP and o.spec.order_type is OrderType.LMT)
+            if not executing:
+                continue
+            px = q.bid if tr.side is Side.LONG else q.ask
+            behind = (px < o.spec.limit) if tr.side is Side.LONG else (px > o.spec.limit)
+            if behind:
+                if str(self.cfg.stops.get("escalation_method", "modify")) == "cancel_replace":
+                    tr.exit_backlog += o.remaining
+                    self._cancel(o)
+                else:
+                    self._modify(o, _replace(o.spec, limit=px))
+        if tr.held == 0:
+            return
+        # 3/6.6 kill on unrealized loss
+        mark = q.bid if tr.side is Side.LONG else q.ask
+        unreal = tr.side.sign * (mark - tr.avg) * tr.held
+        kill = self.risk.limits().kill
+        if not tr.kill_fired and -unreal >= kill:
+            tr.kill_fired = True
+            self.alert("critical", sym, f"KILL: unrealized loss {-unreal:.2f} reached {kill}: full exit")
+            self.full_exit(sym, reason="kill")
+            return
+        # 6.8 app-triggered target
+        if tr.target_price is not None and not tr.exit_all:
+            hit = (q.bid >= tr.target_price) if tr.side is Side.LONG else (q.ask <= tr.target_price)
+            if hit:
+                size = tr.target_size
+                tr.target_price = None
+                tr.target_r = None
+                self.alert("info", sym, "target reached")
+                if size >= 1:
+                    self.full_exit(sym, reason="target")
+                else:
+                    self.partial_exit(sym, size)
+        self.risk.set_open_risk(sym, led.open_risk(tr.side.sign, tr.avg, tr.held, tr.stop_price))
+
+    def _set_default_target(self, tr: Trade) -> None:
+        if tr.target_r is None and tr.target_price is None:
+            tr.target_r = D(self.cfg.targets.default_r)
+            tr.target_size = self._u(tr.symbol).target_size
+        if tr.target_r is not None and tr.r:
+            tr.target_price = tr.avg + tr.side.sign * tr.target_r * tr.r
+
+    # ------------------------------------------------------------------ commands (UI / hotkeys)
+    def set_level(self, sym: str, level) -> None:
+        self._u(sym).trader_level = None if level is None else D(level)
+        self._notify(sym)
+
+    def preview(self, sym: str, side: Side, big: bool = False):
+        m = self._m(sym)
+        u = self._u(sym)
+        acct = self.broker.account()
+        return plan_entry(cfg=self.cfg, symbol=sym, side=side, big=big, quote=m.quote,
+                          trader_level=u.trader_level, ref_high=m.reference_high, ref_low=m.reference_low,
+                          risk=self.risk, today=self.today(), buying_power=acct.buying_power,
+                          entry_pending=bool(self._l(sym).entry_orders()), guard_blocked=u.guard_block,
+                          shortable_shares=self.broker.shortable_shares(sym) if side is Side.SHORT else None,
+                          connected=self.ready and self.broker.connected)
+
+    def enter(self, sym: str, side: Side, big: bool = False):
+        """Entry key (SPEC §5.1). Returns the EntryPreview that was sent, or a Rejection."""
+        if self._l(sym).entry_orders():
+            return Rejection("an entry is already pending on this ticker")
+        if sym in self.trades:
+            return Rejection("a position is already open on this ticker (adding to a position is not supported)")
+        if self.clock.session(self.now()) is Session.OVERNIGHT and not self.broker.overnight_eligible(sym):
+            return Rejection("overnight: this ticker is not eligible for IBKR overnight trading")
+        p = self.preview(sym, side, big)
+        if isinstance(p, Rejection):
+            self.alert("warn", sym, f"entry blocked: {p.reason}")
+            self._notify(sym)
+            return p
+        tid = f"{sym}-{int(self.now())}-{next(self._ids)}"
+        tr = Trade(tid, sym, side, p.risk_level, p.risk_level, big=big, opened_ts=self.now())
+        tr.target_size = self._u(sym).target_size
+        self.trades[sym] = tr
+        self._save(tr)
+        self.risk.record_costs(sym, entries=1)
+        tif = TIF.IOC if str(self.cfg.get("entry", {}).get("tif", "IOC")) == "IOC" else TIF.DAY
+        spec = OrderSpec(sym, side.entry_action, p.shares, OrderType.LMT, p.cap, tif=tif, outside_rth=True,
+                         ref=self._ref(Role.ENTRY, tr))
+        self._place(sym, Role.ENTRY, spec, "entry")
+        self.store.log(self.now(), sym, "entry", {"side": side.value, "shares": p.shares, "cap": str(p.cap),
+                                                  "level": str(p.risk_level), "auto": p.auto_level})
+        self._u(sym).trader_level = None
+        self._drive(sym)
+        self._notify(sym)
+        return p
+
+    def full_exit(self, sym: str, reason: str = "trader") -> None:
+        """A+R, kill, 100% target (SPEC §6.5)."""
+        tr = self.trades.get(sym)
+        if tr is None:
+            return
+        tr.exit_all = True
+        tr.exit_reason = tr.exit_reason or reason
+        tr.target_price = tr.target_r = None
+        for o in self._l(sym).entry_orders():
+            if not o.cancel_sent:
+                self._cancel(o)
+        self._save(tr)
+        self._drive(sym)
+        self._notify(sym)
+
+    def partial_exit(self, sym: str, fraction) -> str:
+        """R = 1/2, Shift+R = 1/4 (SPEC §6.5). Returns what happened."""
+        tr = self.trades.get(sym)
+        if tr is None or tr.held == 0:
+            return "no position"
+        if tr.exit_all:
+            return "full exit already in progress"
+        n = round_half_up(tr.held * D(fraction))
+        if n == 0:
+            return "rounds to 0 shares: nothing done"
+        if n >= tr.held:
+            self.full_exit(sym, reason="partial=all")
+            return "full exit"
+        led = self._l(sym)
+        main = self._main_stop(sym)
+        if main is None or led.any_busy():
+            return "orders busy: try again"
+        if main.remaining < n:
+            return "partial larger than the main stop's coverage"
+        if main.remaining == n:
+            self._make_executable(sym, main)
+        else:
+            self._make_executable(sym, main, qty=n)   # remaining shares get a new stop once the broker confirms
+        self._notify(sym)
+        return f"exiting {n}"
+
+    def move_stop(self, sym: str, price) -> str | None:
+        """Tighten-only stop move (SPEC §6.3, §6.10). Returns an error string, or None when sent."""
+        tr = self.trades.get(sym)
+        if tr is None or tr.held == 0:
+            return "no position"
+        price = D(price)
+        q = self.quote(sym)
+        if q is None:
+            return "no quote"
+        if not tr.no_auto_stop and tr.side.sign * (price - tr.stop_price) <= 0:
+            return "stops only tighten"
+        md = min_stop_distance(q, self.cfg)
+        ok = price <= q.bid - md if tr.side is Side.LONG else price >= q.ask + md
+        if not ok:
+            return f"stop must be at least {md} on the protective side of price"
+        main = self._main_stop(sym)
+        if main is None and tr.no_auto_stop:
+            tr.no_auto_stop = False                     # trader chose a level: protect the position there
+            tr.stop_price = price
+            self._save(tr)
+            self._drive(sym)
+            self._notify(sym)
+            return None
+        if main is None or main.busy:
+            return "stop busy: try again"
+        tr.stop_price = price
+        self._modify(main, _replace(main.spec, stop=price, limit=self._spread_limit(tr.side, price, q)))
+        self._save(tr)
+        self._notify(sym)
+        return None
+
+    def stop_to(self, sym: str, which: str) -> str | None:
+        """B (break-even), 1/2/3 (R multiples), G (slide one step)."""
+        tr = self.trades.get(sym)
+        if tr is None or not tr.r:
+            return "no position"
+        if which == "BE":
+            return self.move_stop(sym, tr.avg)
+        if which in ("1R", "2R", "3R"):
+            return self.move_stop(sym, tr.avg + tr.side.sign * int(which[0]) * tr.r)
+        if which == "slide":
+            return self.move_stop(sym, tr.stop_price + tr.side.sign * D(self.cfg.stops.slide_step_r) * tr.r)
+        return "unknown"
+
+    def set_target(self, sym: str, r_mult=None, price=None) -> None:
+        tr = self.trades.get(sym)
+        if tr is None:
+            return
+        if r_mult is not None:
+            tr.target_r = D(r_mult)
+            tr.target_price = tr.avg + tr.side.sign * tr.target_r * tr.r
+        elif price is not None:
+            tr.target_r = None
+            tr.target_price = D(price)
+        self._notify(sym)
+
+    def cycle_target_size(self, sym: str) -> Decimal:
+        u = self._u(sym)
+        order = [Decimal(1), Decimal("0.5"), Decimal("0.25")]
+        u.target_size = order[(order.index(u.target_size) + 1) % 3] if u.target_size in order else Decimal(1)
+        if sym in self.trades:
+            self.trades[sym].target_size = u.target_size
+        self._notify(sym)
+        return u.target_size
+
+    def escape(self, sym: str) -> None:
+        """Esc: clear risk level, cancel an unfilled entry, clear targets. Never touches stops or positions."""
+        self._u(sym).trader_level = None
+        for o in self._l(sym).entry_orders():
+            if not o.cancel_sent:
+                self._cancel(o)
+        tr = self.trades.get(sym)
+        if tr:
+            tr.target_price = tr.target_r = None
+        self._notify(sym)
+
+    def panic(self, sym: str | None = None) -> None:
+        """Ctrl+X (one ticker) / Ctrl+Shift+X (sym=None: every ticker)."""
+        syms = [sym] if sym else sorted(set(self.trades) | {s for s, l in self.ledgers.items() if l.entry_orders()})
+        for s in syms:
+            self._u(s).trader_level = None
+            self.full_exit(s, reason="panic")
+            for o in self._l(s).entry_orders():
+                if not o.cancel_sent:
+                    self._cancel(o)
+            self.alert("warn", s, "PANIC: flattening and cancelling all orders")
+        self._notify(sym)
+
+    # ------------------------------------------------------------------ Position Guard (SPEC §6.9)
+    def tick(self) -> None:
+        if self._queue:
+            self._drain()
+        for sym in set(self.ledgers) | set(self.trades) | set(self.broker.positions()):
+            self.guard_check(sym)
+        self._notify(None)
+
+    def guard_check(self, sym: str) -> None:
+        if not self.ready or not self.broker.connected:
+            return
+        u = self._u(sym)
+        tr = self.trades.get(sym)
+        led = self._l(sym)
+        bp = self.broker.positions().get(sym)
+        broker_qty = bp.qty if bp else 0
+        app_qty = (tr.side.sign * tr.held) if tr else 0
+        pending_entry = sum(o.worst_remaining for o in led.entry_orders())
+        known = set(led.orders)
+        unknown = [o for o in self.broker.open_orders() if o.spec.symbol == sym and o.order_id not in known]
+
+        wrong_side = broker_qty != 0 and app_qty != 0 and (broker_qty > 0) != (app_qty > 0)
+        too_large = abs(broker_qty) > abs(app_qty) + pending_entry or (broker_qty != 0 and app_qty == 0
+                                                                        and pending_entry == 0)
+        smaller = abs(broker_qty) < abs(app_qty) and not wrong_side
+        problem = wrong_side or too_large or smaller or bool(unknown)
+        if not problem:
+            if u.guard_block and u.guard_sticky:
+                return                                  # needs the trader's acknowledgement (guard_ack)
+            if u.guard_block:
+                self.alert("info", sym, "position guard: mismatch resolved, entries unblocked")
+            u.guard_block = None
+            u.guard_strikes = 0
+            return
+        u.guard_strikes += 1
+        if u.guard_strikes == 1:
+            u.guard_first_seen = self.now()
+        # let in-flight broker events land first: the mismatch must survive N checks and S seconds
+        if (u.guard_strikes < int(self.cfg.guard.get("confirm_checks", 2))
+                or self.now() - u.guard_first_seen < float(self.cfg.guard.get("confirm_s", 1.0))):
+            return
+        if wrong_side or too_large:
+            self._guard_flatten(sym, broker_qty, bp.avg_cost if bp else ZERO,
+                                "wrong side" if wrong_side else "position larger than expected")
+        elif smaller:
+            reason = f"broker shows {broker_qty}, app expected {app_qty}"
+            if u.guard_block != reason:
+                self.alert("critical", sym, f"position guard: {reason}; entries blocked, coverage reduced")
+            u.guard_block = reason
+            u.guard_sticky = True
+            tr.held = abs(broker_qty)                   # adopt the smaller size so stops never over-cover
+            self._save(tr)
+            self._drive(sym)
+            if tr.held == 0:
+                self._close_trade(sym)
+        if unknown:
+            reason = f"{len(unknown)} order(s) not placed by the app"
+            if u.guard_block != reason:
+                self.alert("critical", sym, f"position guard: {reason}; entries blocked until resolved")
+            u.guard_block = reason
+
+    def guard_ack(self, sym: str) -> None:
+        """Trader acknowledges a Position Guard alert; entries unblock if broker and app now agree."""
+        u = self._u(sym)
+        u.guard_sticky = False
+        u.guard_strikes = 0
+        self.guard_check(sym)
+        self._notify(sym)
+
+    def _guard_flatten(self, sym: str, broker_qty: int, avg_cost: Decimal, why: str) -> None:
+        u = self._u(sym)
+        if u.guard_block and u.guard_block.startswith("flattening"):
+            return
+        u.guard_block = f"flattening: {why}"
+        self.alert("critical", sym, f"position guard: {why} (broker {broker_qty}); flattening and cancelling all orders")
+        side = Side.LONG if broker_qty > 0 else Side.SHORT
+        old = self.trades.get(sym)
+        tid = f"{sym}-guard-{int(self.now())}"
+        tr = Trade(tid, sym, side, old.risk_level if old else avg_cost, old.stop_price if old else avg_cost,
+                   held=abs(broker_qty), avg=avg_cost, adopted=True, exit_all=True, exit_reason="position guard",
+                   realized=ZERO)
+        if old:
+            old.closed = True
+            self._save(old)
+            if old.realized < 0:
+                self.risk.record_closed_trade(sym, old.realized, self.today(), self.now(), "guard")
+        self.trades[sym] = tr
+        self._save(tr)
+        led = self._l(sym)
+        for o in led.orders.values():
+            if o.live and not o.cancel_sent:
+                self._cancel(o)
+        for o in self.broker.open_orders():
+            if o.spec.symbol == sym and o.order_id not in led.orders:
+                led.add(TrackedOrder(o.order_id, Role.FLATTEN, o.spec, status=o.status, filled=o.filled,
+                                     origin="outside order"))
+                self._cancel(led.orders[o.order_id])
+        # cancelled orders stop counting once the broker confirms; then _drive sends the flatten order
+        for o in led.exit_orders():
+            if o.live and o.role is not Role.EXIT:
+                o.role = Role.FLATTEN
+        self._drive(sym)
+
+    # ------------------------------------------------------------------ startup / reconnect
+    def start_day(self) -> None:
+        acct = self.broker.account()
+        self.risk.start_day(self.today(), acct.net_liq)
+
+    def reconcile(self) -> None:
+        """Rebuild the ledger from the broker before allowing entries (SPEC §14 Operations)."""
+        self.ready = False
+        saved = self.store.open_trades()
+        positions = self.broker.positions()
+        open_orders = self.broker.open_orders()
+        # forget ledger entries the broker no longer has
+        live_ids = {o.order_id for o in open_orders}
+        for led in self.ledgers.values():
+            for o in led.orders.values():
+                if o.live and o.order_id not in live_ids:
+                    o.status = OrderStatus.CANCELLED
+                    o.pending = None
+                    o.cancel_sent = False
+        for o in open_orders:
+            parts = (o.spec.ref or "").split(":")
+            sym = o.spec.symbol
+            led = self._l(sym)
+            if o.order_id in led.orders:
+                t = led.orders[o.order_id]
+                t.status, t.filled, t.spec, t.pending = o.status, o.filled, o.spec, None
+                continue
+            if len(parts) >= 3 and parts[0] == REF_PREFIX:
+                role = Role(parts[1])
+                origin = "original stop" if role is Role.STOP else role.value
+                led.add(TrackedOrder(o.order_id, role, o.spec, status=o.status, filled=o.filled, origin=origin))
+        for sym, bp in positions.items():
+            tr = self.trades.get(sym) or saved.get(sym)
+            side = Side.LONG if bp.qty > 0 else Side.SHORT
+            if tr is None or tr.side is not side:
+                level, orig = None, None
+                for o in self._l(sym).stops():
+                    level = o.spec.stop
+                    parts = (o.spec.ref or "").split(":")
+                    if len(parts) > 4:
+                        orig = D(parts[4])
+                tr = Trade(f"{sym}-adopted-{int(self.now())}", sym, side, orig or level or bp.avg_cost,
+                           level or bp.avg_cost, adopted=True)
+                if level is None:
+                    self.alert("critical", sym, "position found with no app stop and no known risk level: "
+                                                "entries blocked; set a stop or close it")
+                    self._u(sym).guard_block = "unprotected position after restart"
+                    self._u(sym).guard_sticky = True
+                    tr.no_auto_stop = True
+            tr.held = abs(bp.qty)
+            tr.avg = bp.avg_cost if not tr.avg else tr.avg
+            tr.r_locked = True
+            if tr.r is None:
+                tr.r = abs(tr.avg - tr.risk_level)
+            stops = self._l(sym).stops()
+            if stops:
+                tr.stop_price = stops[0].spec.stop
+            self.trades[sym] = tr
+            self._save(tr)
+        for sym in list(self.trades):
+            if sym not in positions and not self._l(sym).entry_orders():
+                tr = self.trades[sym]
+                if tr.held:
+                    self.alert("warn", sym, "app expected a position the broker does not have: closing it in the ledger")
+                    tr.held = 0
+                self._close_trade(sym)
+        for sym in set(self.trades) | set(self.ledgers):
+            self._drive(sym)
+        self.ready = True
+        self.alert("info", None, "reconciled with broker: entries allowed")
+        self._notify(None)
+
+    # ------------------------------------------------------------------ UI snapshot
+    def snapshot(self, sym: str) -> dict:
+        m = self._m(sym)
+        tr = self.trades.get(sym)
+        u = self._u(sym)
+        led = self._l(sym)
+        f = lambda x: None if x is None else float(x)
+        st = self.risk.status(sym)
+        out = {"market": m.snapshot(self.cfg.charts.reversion_tiers), "ready": self.ready,
+               "trader_level": f(u.trader_level), "target_size": float(u.target_size),
+               "guard_block": u.guard_block, "risk": st, "position": None,
+               "orders": [{"id": o.order_id, "role": o.role.value, "origin": o.origin, "qty": o.remaining,
+                           "stop": f(o.spec.stop), "limit": f(o.spec.limit), "status": o.status.value,
+                           "busy": o.busy} for o in led.orders.values() if o.live]}
+        if tr:
+            q = m.quote
+            mark = (q.bid if tr.side is Side.LONG else q.ask) if q else None
+            unreal = tr.side.sign * (mark - tr.avg) * tr.held if mark is not None and tr.held else ZERO
+            open_r = (unreal / (tr.r * tr.held)) if tr.r and tr.held else None
+            out["position"] = {
+                "side": tr.side.value, "held": tr.held, "avg": f(tr.avg), "risk_level": f(tr.risk_level),
+                "stop": f(tr.stop_price), "r": f(tr.r), "realized": f(tr.realized), "unrealized": f(unreal),
+                "open_r": f(open_r), "target": f(tr.target_price), "target_size": float(tr.target_size),
+                "exit_all": tr.exit_all,
+                "r_lines": {f"{k}R": f(tr.avg + tr.side.sign * k * tr.r) for k in (1, 2, 3)} if tr.r else {},
+            }
+        if not tr:
+            for side in (Side.LONG, Side.SHORT):
+                p = self.preview(sym, side)
+                if isinstance(p, EntryPreview):
+                    out.setdefault("previews", {})[side.value] = {
+                        "level": f(p.risk_level), "cap": f(p.cap), "shares": p.shares,
+                        "risk": f(p.risk_dollars), "auto": p.auto_level, "warnings": p.warnings,
+                        "r_lines": {k: f(v) for k, v in p.r_lines.items()}}
+                else:
+                    out.setdefault("previews", {})[side.value] = {"rejected": p.reason}
+        return out
+
+
+# ====================================================================== small helpers
+def _replace(spec: OrderSpec, **kw) -> OrderSpec:
+    d = dict(spec.__dict__)
+    d.update(kw)
+    return OrderSpec(**d)
+
+
+def _same(a: OrderSpec, b: OrderSpec) -> bool:
+    return (a.qty, a.order_type, a.limit, a.stop) == (b.qty, b.order_type, b.limit, b.stop)

@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src ws://127.0.0.1:8766; style-src 'self' 'unsafe-inline'">
+<title>Trading Assistant</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: #0b0e11; color: #c9d1d9; height: 100vh; display: flex; flex-direction: column; }
+  .banner { padding: 6px 12px; font-weight: 600; }
+  .banner.critical { background: #5c1a1a; color: #ffd6d6; }
+  .hidden { display: none !important; }
+  main { flex: 1; display: grid; grid-template-columns: 1fr 1fr 340px; gap: 6px; padding: 6px; min-height: 0; }
+  .panel { border: 2px solid #2f81f7; border-radius: 6px; overflow: hidden; min-height: 0; position: relative; }
+  .side { display: grid; grid-template-rows: auto 1fr; gap: 6px; min-height: 0; }
+  #hud { background: #11161c; border-radius: 6px; padding: 10px; }
+  #hud h2 { margin: 0 0 4px; font-size: 18px; }
+  #hud .big { font-size: 22px; font-weight: 600; }
+  #hud hr { border: 0; border-top: 1px solid #222a33; margin: 8px 0; }
+  .pos.long { color: #26a69a; font-weight: 700; font-size: 16px; }
+  .pos.short { color: #ef5350; font-weight: 700; font-size: 16px; }
+  .muted { color: #7d8590; }
+  #alerts { background: #11161c; border-radius: 6px; padding: 8px; overflow: auto; font-size: 12px; }
+  .alert.critical { color: #ff7b72; } .alert.warn { color: #e3b341; } .alert.info { color: #8b949e; }
+  #buttons { display: flex; flex-wrap: wrap; gap: 4px; padding: 6px; border-top: 1px solid #1b2229; }
+  button { background: #21262d; color: #c9d1d9; border: 1px solid #30363d; border-radius: 4px; padding: 4px 8px; cursor: pointer; }
+  button.danger { background: #8e1519; border-color: #da3633; color: #fff; }
+  #help { position: fixed; top: 40px; left: 50%; transform: translateX(-50%); background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 12px 18px; z-index: 10; box-shadow: 0 8px 30px #000a; }
+  #help td { padding: 2px 10px 2px 0; }
+  kbd { background: #30363d; border-radius: 3px; padding: 1px 5px; }
+  #toasts { position: fixed; bottom: 50px; right: 12px; display: flex; flex-direction: column; gap: 6px; z-index: 11; }
+  .toast { background: #161b22; border: 1px solid #30363d; border-radius: 6px; padding: 6px 10px; max-width: 420px; }
+  .toast.warn { border-color: #e3b341; } .toast.critical { border-color: #ff7b72; }
+</style>
+</head>
+<body>
+  <div id="banner" class="banner hidden"></div>
+  <main>
+    <div class="panel" id="chart1m"></div>
+    <div class="panel" id="chart5s"></div>
+    <div class="side"><div id="hud">Connecting to engine…</div><div id="alerts"></div></div>
+  </main>
+  <div id="buttons"></div>
+  <div id="help" class="hidden"></div>
+  <div id="toasts"></div>
+  <script src="dist/app.js"></script>
+</body>
+</html>

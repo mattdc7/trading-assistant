@@ -1,0 +1,176 @@
+"""Per-ticker market state: session highs/lows, reference high/low, VWAP, bars (SPEC §2, §7)."""
+from __future__ import annotations
+
+import datetime as dt
+from dataclasses import dataclass, field
+from decimal import Decimal
+
+from ..models import ZERO, D, Quote
+from ..sessions import Session, SessionClock
+
+
+@dataclass
+class Bar:
+    t: int                 # bar start, epoch seconds
+    o: Decimal
+    h: Decimal
+    l: Decimal
+    c: Decimal
+    v: int = 0
+
+    def to_json(self) -> dict:
+        return {"time": self.t, "open": float(self.o), "high": float(self.h),
+                "low": float(self.l), "close": float(self.c), "volume": self.v}
+
+
+class BarBuilder:
+    """Builds live bars of `seconds` length from trades. Completed bars are kept in `bars`."""
+
+    def __init__(self, seconds: int, keep: int = 5000):
+        self.seconds = seconds
+        self.keep = keep
+        self.bars: list[Bar] = []      # completed
+        self.current: Bar | None = None
+
+    def on_trade(self, ts: float, price: Decimal, size: int) -> Bar | None:
+        """Returns the bar that just completed, if any."""
+        start = int(ts) - int(ts) % self.seconds
+        done = None
+        if self.current is None or start > self.current.t:
+            if self.current is not None:
+                self.bars.append(self.current)
+                if len(self.bars) > self.keep:
+                    del self.bars[: len(self.bars) - self.keep]
+                done = self.current
+            self.current = Bar(start, price, price, price, price, size)
+        else:
+            b = self.current
+            b.h = max(b.h, price)
+            b.l = min(b.l, price)
+            b.c = price
+            b.v += size
+        return done
+
+    @property
+    def last_completed(self) -> Bar | None:
+        return self.bars[-1] if self.bars else None
+
+
+@dataclass
+class VwapSegment:
+    anchor: dt.datetime
+    pv: Decimal = ZERO
+    vol: int = 0
+    points: list = field(default_factory=list)   # (epoch, vwap) for drawing
+
+    @property
+    def value(self) -> Decimal | None:
+        return (self.pv / self.vol) if self.vol else None
+
+
+class TickerState:
+    def __init__(self, symbol: str, clock: SessionClock, prev_close: Decimal | None = None):
+        self.symbol = symbol
+        self.clock = clock
+        self.prev_close = prev_close
+        self.quote: Quote | None = None
+        self.last: Decimal | None = None
+        self.day: dt.date | None = None
+        self.pm_high = self.pm_low = None
+        self.hod = self.lod = None
+        self.ah_high = self.ah_low = None
+        self.vwap_segments: list[VwapSegment] = []
+        self.bars_5s = BarBuilder(5)
+        self.bars_1m = BarBuilder(60)
+        self.session: Session | None = None
+
+    # ---- inputs -------------------------------------------------------
+    def on_quote(self, q: Quote) -> None:
+        self.quote = q
+
+    def on_trade(self, ts: float, price, size: int) -> None:
+        price = D(price)
+        et = self.clock.to_et(ts)
+        sess = self.clock.session(ts)
+        self.session = sess
+        if sess is Session.PRE and self.day != et.date():
+            self._new_day(et.date())
+        self.last = price
+        if sess is Session.PRE:
+            self.pm_high = price if self.pm_high is None else max(self.pm_high, price)
+            self.pm_low = price if self.pm_low is None else min(self.pm_low, price)
+        elif sess is Session.REGULAR:
+            self.hod = price if self.hod is None else max(self.hod, price)
+            self.lod = price if self.lod is None else min(self.lod, price)
+        elif sess is Session.AFTER:
+            self.ah_high = price if self.ah_high is None else max(self.ah_high, price)
+            self.ah_low = price if self.ah_low is None else min(self.ah_low, price)
+        # VWAP: fresh segment at each session start
+        anchor = self.clock.session_anchor(ts)
+        if not self.vwap_segments or self.vwap_segments[-1].anchor != anchor:
+            self.vwap_segments.append(VwapSegment(anchor))
+        seg = self.vwap_segments[-1]
+        seg.pv += price * size
+        seg.vol += size
+        seg.points.append((int(ts), seg.value))
+        self.bars_5s.on_trade(ts, price, size)
+        self.bars_1m.on_trade(ts, price, size)
+
+    def _new_day(self, day: dt.date) -> None:
+        self.day = day
+        self.pm_high = self.pm_low = self.hod = self.lod = self.ah_high = self.ah_low = None
+
+    # ---- derived ------------------------------------------------------
+    @property
+    def vwap(self) -> Decimal | None:
+        return self.vwap_segments[-1].value if self.vwap_segments else None
+
+    @property
+    def reference_high(self) -> Decimal | None:
+        """PM high in pre-market; HOD from 9:30 on (AH/overnight keep the regular HOD) (SPEC §2)."""
+        if self.session is Session.PRE:
+            return self.pm_high
+        return self.hod if self.hod is not None else self.pm_high
+
+    @property
+    def reference_low(self) -> Decimal | None:
+        if self.session is Session.PRE:
+            return self.pm_low
+        return self.lod if self.lod is not None else self.pm_low
+
+    @property
+    def pct_up_on_day(self) -> Decimal | None:
+        if self.prev_close and self.last is not None:
+            return self.last / self.prev_close - 1
+        return None
+
+    @property
+    def pct_down_from_high(self) -> Decimal | None:
+        h = self.reference_high
+        if h and self.last is not None:
+            return (h - self.last) / h
+        return None
+
+    def reversion_levels(self, tiers) -> list[tuple[Decimal, Decimal]]:
+        h = self.reference_high
+        if h is None:
+            return []
+        return [(D(t), h * (1 - D(t))) for t in tiers]
+
+    def snapshot(self, tiers) -> dict:
+        f = lambda x: None if x is None else float(x)
+        return {
+            "symbol": self.symbol,
+            "last": f(self.last),
+            "bid": f(self.quote.bid) if self.quote else None,
+            "ask": f(self.quote.ask) if self.quote else None,
+            "session": self.session.value if self.session else None,
+            "pm_high": f(self.pm_high), "pm_low": f(self.pm_low),
+            "hod": f(self.hod), "lod": f(self.lod),
+            "ah_high": f(self.ah_high), "ah_low": f(self.ah_low),
+            "ref_high": f(self.reference_high), "ref_low": f(self.reference_low),
+            "vwap": f(self.vwap),
+            "pct_up": f(self.pct_up_on_day),
+            "pct_down_from_high": f(self.pct_down_from_high),
+            "reversion": [[float(t), float(p)] for t, p in self.reversion_levels(tiers)],
+        }
