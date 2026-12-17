@@ -84,22 +84,27 @@ def _engine_with_band(make_engine, prev_close="3.20"):
     return e, b, r, c
 
 
-def test_long_blocked_when_stop_is_below_lower_band(make_engine):
+def test_long_stop_beyond_lower_band_warns_but_is_allowed(make_engine):
     e, b, *_ = _engine_with_band(make_engine)                      # band 4.50 - 5.50
     e.set_level("ABC", "4.40")
-    r = e.enter("ABC", Side.LONG)
-    assert isinstance(r, Rejection) and "tighter than 1R" in r.reason
+    p = e.enter("ABC", Side.LONG)
+    assert isinstance(p, EntryPreview) and any(w.startswith("HALT RISK") for w in p.warnings)
+    assert any("HALT RISK" in a.text and a.level == "warn" for a in e.alerts)
+
+
+def test_stop_inside_band_has_no_halt_risk_warning(make_engine):
+    e, b, *_ = _engine_with_band(make_engine)
     e.set_level("ABC", "4.60")
     p = e.enter("ABC", Side.LONG)
-    assert isinstance(p, EntryPreview) and any("halt band" in w for w in p.warnings)
+    assert isinstance(p, EntryPreview) and not any(w.startswith("HALT RISK") for w in p.warnings)
+    assert any("halt band" in w for w in p.warnings)
 
 
-def test_short_blocked_when_stop_is_above_upper_band(make_engine):
+def test_short_stop_beyond_upper_band_warns_but_is_allowed(make_engine):
     e, b, *_ = _engine_with_band(make_engine)
     e.set_level("ABC", "5.60")
-    assert isinstance(e.enter("ABC", Side.SHORT), Rejection)
-    e.set_level("ABC", "5.40")
-    assert isinstance(e.enter("ABC", Side.SHORT), EntryPreview)
+    p = e.enter("ABC", Side.SHORT)
+    assert isinstance(p, EntryPreview) and any(w.startswith("HALT RISK") for w in p.warnings)
 
 
 def test_wider_band_allows_the_same_stop(make_engine):

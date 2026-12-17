@@ -37,9 +37,13 @@
   #help { background: #11161c; border-radius: 6px; padding: 8px; }
   .kbhead { margin-bottom: 4px; font-size: 12px; }
   .kbrow { display: flex; gap: 3px; margin-bottom: 3px; }
-  .key { width: 62px; height: 40px; border-radius: 5px; background: #1b2229; border: 1px solid #2b333c; padding: 2px 5px; font-size: 10px; line-height: 1.1; overflow: hidden; }
-  .key b { display: block; font-size: 12px; color: #e6edf3; } .key span { font-size: 9.5px; } .key span { color: #aeb7c0; }
-  .key.wide { width: 40px; } .key.wide b { font-size: 10px; color: #7d8590; } .key.blank { visibility: hidden; width: 40px; }
+  .key { width: 64px; min-height: 44px; border-radius: 5px; background: #1b2229; border: 1px solid #2b333c; padding: 2px 3px; font-size: 10px; line-height: 1.1; display: flex; flex-direction: column; gap: 2px; }
+  .key b { font-size: 11px; color: #e6edf3; } .key span { font-size: 9.5px; color: #aeb7c0; }
+  .key.wide { width: 40px; } .key.wide b { font-size: 10px; color: #7d8590; }
+  .kbtn { width: 100%; padding: 2px 2px; font-size: 11px; font-weight: 600; line-height: 1.15; color: #e6edf3; background: rgba(255,255,255,.07); border-color: rgba(255,255,255,.18); }
+  .kbtn:hover { background: rgba(255,255,255,.18); }
+  .kbtn i { display: block; font-style: normal; font-weight: 400; font-size: 9px; color: #aeb7c0; }
+  .kbtn.danger { background: #8e1519; border-color: #da3633; color: #fff; }
   .key.entry { background: #0f3d2e; border-color: #1f7a55; } .key.exit { background: #4a1f1f; border-color: #8e3a3a; }
   .key.stop { background: #1d2f4f; border-color: #3a5d99; } .key.level { background: #3d3214; border-color: #8a6d1f; }
   .key.cancel { background: #33263f; border-color: #6c4a8a; } .key.mod { background: #2b333c; border-color: #57606a; }
@@ -66,6 +70,7 @@
     border: 1px solid #2c3640; border-radius: 4px; padding: 4px 8px; font: 12px monospace; color: #c9d1d9; }
   .candletip .inside { color: #ff5252; font-weight: bold; }
   .candletip.hidden { display: none; }
+  .haltwarn { margin-top: 4px; color: #ff5252; font-weight: 700; font-size: 12px; }
 </style>
 </head>
 <body>

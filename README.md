@@ -79,14 +79,21 @@ Not yet done:
   (missed-opportunity log, `data/movers.sqlite`). Paper mode finds tickers with IBKR's top % gainers scanner.
 - `engine/halts.py`: LULD bands from the prior close (Tier 2: 10% above $3, 20% from $0.75 to $3, lesser of
   $0.15/75% below $0.75; Tier 1 5% above $3; doubled 15:35-16:00 except Tier 2 above $3; overnight 20% with a
-  $1/$3 minimum). An entry is blocked when the stop (1R) is outside the live band on its side. A warning fires
+  $1/$3 minimum). When the stop (1R) is outside the live band on its side, the entry is allowed but shows and alerts a
+  HALT RISK warning (trader's change 2026-12-17; it used to block). A warning fires
   if the band later moves inside an open position's stop; the stop itself is never moved for it.
 
 ## Trader changes to the spec (2026-12-16)
 
 - The automatic target is **5R** (spec: 2R). Ctrl+1/2/3 still set a closer target if you choose to.
 - Plain click on the chart sets the risk level before entry, and the level line can be dragged anywhere
-  before entry. After entry, dragging the stop line obeys tighten-only.
+  before entry. After entry, a stop moves tighter freely, and may move looser only to a level that is still
+  at or past break-even (average entry), so the trade can never turn into a loss.
+- Flip button: closes the position, then enters the other side at a new risk level once flat.
+- Hovering a candle shows its high/low and how far the stop sits beyond it.
+- The on-screen keyboard keys are buttons, and no on-screen button asks for confirmation (a single click
+  sends an entry). Keyboard entries still need two keys.
+- The side panel shows the shares held in the trade, updating as partial exits fill.
 - The launchers download and install any new version from GitHub when the app starts. A banner shows when a
   newer version appears while the app is open; it never restarts itself mid-session.
 
@@ -111,6 +118,6 @@ Not yet done:
 6. **Open risk** used in the budget checks includes entry orders still working (remaining shares ×
    |cap − stop|), so two quick entries on different tickers can't both spend the same budget.
 7. **Kill** measures unrealized loss at the bid (long) or ask (short).
-8. **On-screen entry buttons** ask for a confirmation click, keeping risk-increasing actions at two steps.
+8. **On-screen entry buttons** originally asked for a confirmation click; the trader removed it on 2026-12-17.
 9. **Position found after restart with no app stop**: the app does not invent a stop. It alerts and blocks
    entries; the first stop key or click places the stop.

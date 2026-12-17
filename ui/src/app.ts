@@ -73,7 +73,7 @@ class ChartView {
     });
     this.vwapOld = this.chart.addSeries(LineSeries, { color: "rgba(245,197,66,0.35)", lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
     this.vwapNow = this.chart.addSeries(LineSeries, { color: VWAP_COLOR, lineWidth: 2, priceLineVisible: false, lastValueVisible: false, title: "VWAP" });
-    // Dragging a line: the pre-entry risk level (any direction) or a stop after entry (engine enforces tighten-only).
+    // Dragging a line: the pre-entry risk level (any direction) or a stop after entry (engine: tighten-only, or looser while still at/past break-even).
     el.addEventListener("mousedown", (e) => {
       if (e.button !== 0 || e.ctrlKey || e.shiftKey) return;
       const y = e.clientY - el.getBoundingClientRect().top;
@@ -508,11 +508,20 @@ class App {
       : pv.short?.auto ? "short" : pv.long?.auto ? "long" : null;
     if (!side) return `<div class="sharesbox muted">Click the chart to set a risk level</div>`;
     const x = pv[side];
+    if (s.position) {
+      const pos = s.position;
+      const add = !x ? "" : x.rejected ? `can add 0 · ${x.rejected}` : `can add ${x.shares} at stop ${x.level.toFixed(2)}`;
+      return `<div class="sharesbox ${side}"><div class="lbl">In trade (${side})</div><div class="n">${pos.held} sh</div>
+        <div class="why">avg ${pos.avg.toFixed(2)} · stop ${pos.stop == null ? "—" : pos.stop.toFixed(2)}${pos.exit_all ? " · <b>EXITING</b>" : ""}</div>
+        <div class="why muted">${add}</div></div>`;
+    }
     if (!x) return "";
-    const what = s.position ? "Can add" : `Shares allowed (${side})`;
+    const what = `Shares allowed (${side})`;
+    const halt = x.warnings ? x.warnings.find((w: string) => w.startsWith("HALT RISK")) : null;
     if (x.rejected) return `<div class="sharesbox blocked"><div class="lbl">${what}</div><div class="n">0</div><div class="why">${x.rejected}</div></div>`;
     return `<div class="sharesbox ${side}"><div class="lbl">${what}</div><div class="n">${x.shares}</div>
-      <div class="why">stop ${x.level.toFixed(2)} · cap ${x.cap.toFixed(2)} · risk $${x.risk.toFixed(2)}${x.warnings.length ? " · " + x.warnings.join(", ") : ""}</div></div>`;
+      <div class="why">stop ${x.level.toFixed(2)} · cap ${x.cap.toFixed(2)} · risk $${x.risk.toFixed(2)}${x.warnings.length ? " · " + x.warnings.filter((w: string) => w !== halt).join(", ") : ""}</div>
+      ${halt ? `<div class="haltwarn">⚠ ${halt}</div>` : ""}</div>`;
   }
 
   renderMovers(rows: any[]) {
@@ -547,7 +556,11 @@ class App {
   }
 
   buildHelp() {
-    document.getElementById("help")!.innerHTML = keyboardMap();
+    const el = document.getElementById("help")!;
+    el.innerHTML = keyboardMap();
+    el.querySelectorAll<HTMLButtonElement>("button.kbtn").forEach((b) => {
+      b.onclick = () => { b.blur(); this.act(KEY_ACTIONS[Number(b.dataset.ka)]); };
+    });
   }
 
   buildButtons() {
@@ -573,9 +586,7 @@ class App {
       if (a.kind === "panic") b.className = "danger";
       b.onclick = () => {
         b.blur();     // so Enter/Space later can't press this button again
-        // on-screen entries still take two steps: click, then confirm (SPEC §1, risk-increasing = two keys)
-        if (a.kind === "enter" && !confirm(`${label}: send entry?`)) return;
-        this.act(a);
+        this.act(a);  // trader's rule 2026-12-16: no on-screen confirmation
       };
       el.appendChild(b);
     }
@@ -588,36 +599,54 @@ class App {
 }
 
 // On-screen keyboard: every hotkey drawn on its real key (US layout), coloured by kind.
-const KEYMAP: Record<string, [string, string]> = {
-  Esc: ["Clear / cancel", "cancel"], F1: ["Panel 1", "nav"], F2: ["Panel 2", "nav"], F3: ["Panel 3", "nav"],
-  F4: ["Panel 4", "nav"], F5: ["Panel 5", "nav"], F6: ["Panel 6", "nav"], F12: ["This map", "nav"],
-  "`": ["Switch ticker", "nav"], "1": ["Stop 1R ^target", "stop"], "2": ["Stop 2R ^target", "stop"],
-  "3": ["Stop 3R ^target", "stop"],
-  Q: ["Risk: HOD", "level"], W: ["Risk: PM high", "level"], E: ["Risk: 1-min high", "level"], R: ["Sell ½ ⇧¼ A+R all", "exit"],
-  T: ["Arm trigger", "entry"],
-  A: ["Hold = mod", "mod"], S: ["Short A+ ⇧big", "entry"], D: ["(gap)", "none"], F: ["Long A+ ⇧big", "entry"],
-  G: ["Slide stop", "stop"],
-  Z: ["Risk: LOD", "level"], X: ["Risk: PM low ^PANIC", "level"], C: ["Risk: 1-min low", "level"], V: ["Target size", "stop"],
-  B: ["Stop to BE", "stop"],
+// Each action on a key is also a button: clicking it does what the hotkey does (no confirmation).
+type KeyDef = { kind: string; acts: [string, string, Action][] };   // [button label, hotkey hint, action]
+const lvl = (k: "Q" | "W" | "E" | "Z" | "X" | "C"): Action => ({ kind: "level_key", key: k });
+const KEYS: Record<string, KeyDef> = {
+  Esc: { kind: "cancel", acts: [["Cancel / clear", "Esc", { kind: "escape" }]] },
+  F12: { kind: "nav", acts: [["Hide keys", "F12", { kind: "help" }]] },
+  "`": { kind: "nav", acts: [["Ticker", "`", { kind: "ticker_box" }]] },
+  "1": { kind: "stop", acts: [["Stop 1R", "1", { kind: "stop", which: "1R" }], ["Target 1R", "Ctrl+1", { kind: "target", r: 1 }]] },
+  "2": { kind: "stop", acts: [["Stop 2R", "2", { kind: "stop", which: "2R" }], ["Target 2R", "Ctrl+2", { kind: "target", r: 2 }]] },
+  "3": { kind: "stop", acts: [["Stop 3R", "3", { kind: "stop", which: "3R" }], ["Target 3R", "Ctrl+3", { kind: "target", r: 3 }]] },
+  Q: { kind: "level", acts: [["Risk: HOD", "Q", lvl("Q")]] },
+  W: { kind: "level", acts: [["Risk: PM high", "W", lvl("W")]] },
+  E: { kind: "level", acts: [["Risk: 1m high", "E", lvl("E")]] },
+  R: { kind: "exit", acts: [["Sell ½", "R", { kind: "exit_partial", fraction: 0.5 }], ["Sell ¼", "Shift+R", { kind: "exit_partial", fraction: 0.25 }], ["Close all", "A+R", { kind: "exit_full" }]] },
+  T: { kind: "none", acts: [] },
+  A: { kind: "mod", acts: [] },
+  S: { kind: "entry", acts: [["Short", "A+S", { kind: "enter", side: "short", big: false }], ["Big short", "Shift+S", { kind: "enter", side: "short", big: true }]] },
+  D: { kind: "none", acts: [] },
+  F: { kind: "entry", acts: [["Long", "A+F", { kind: "enter", side: "long", big: false }], ["Big long", "Shift+F", { kind: "enter", side: "long", big: true }]] },
+  G: { kind: "stop", acts: [["Slide stop", "G", { kind: "stop", which: "slide" }]] },
+  Z: { kind: "level", acts: [["Risk: LOD", "Z", lvl("Z")]] },
+  X: { kind: "level", acts: [["Risk: PM low", "X", lvl("X")], ["PANIC", "Ctrl+X", { kind: "panic", all: false }]] },
+  C: { kind: "level", acts: [["Risk: 1m low", "C", lvl("C")]] },
+  V: { kind: "stop", acts: [["Target size", "V", { kind: "target_size" }]] },
+  B: { kind: "stop", acts: [["Stop to BE", "B", { kind: "stop", which: "BE" }]] },
 };
 const ROWS: string[][] = [
   ["Esc", "F12"],
-  ["`", "1", "2", "3", "4", "5"],
+  ["`", "1", "2", "3"],
   ["Tab", "Q", "W", "E", "R", "T"],
   ["Caps", "A", "S", "D", "F", "G"],
   ["Shift", "Z", "X", "C", "V", "B"],
-  ["Ctrl"],
 ];
+const KEY_ACTIONS: Action[] = [];
 function keyboardMap(): string {
-  const rows = ROWS.map((r, i) => `<div class="kbrow" style="margin-left:${[0, 0, 10, 16, 24, 0][i]}px">${r.map((k) => {
-    if (!k) return `<div class="key blank"></div>`;
-    const [desc, kind] = KEYMAP[k] ?? ["", "none"];
-    const wide = ["Tab", "Caps", "Shift", "Ctrl"].includes(k) ? " wide" : "";
-    if (wide) return `<div class="key mod${wide}"><b>${k}</b></div>`;
-    return `<div class="key ${kind}${wide}"><b>${k}</b><span>${desc}</span></div>`;
+  KEY_ACTIONS.length = 0;
+  const rows = ROWS.map((r, i) => `<div class="kbrow" style="margin-left:${[0, 0, 8, 14, 20][i]}px">${r.map((k) => {
+    if (["Tab", "Caps", "Shift"].includes(k)) return `<div class="key mod wide"><b>${k}</b></div>`;
+    const d = KEYS[k] ?? { kind: "none", acts: [] };
+    const btns = d.acts.map(([label, hint, a]) => {
+      KEY_ACTIONS.push(a);
+      const danger = a.kind === "panic" ? " danger" : "";
+      return `<button class="kbtn${danger}" data-ka="${KEY_ACTIONS.length - 1}" title="${label} (${hint})">${label}<i>${hint}</i></button>`;
+    }).join("");
+    const note = k === "A" ? `<span>hold with S / F / R</span>` : "";
+    return `<div class="key ${d.kind}"><b>${k}</b>${btns}${note}</div>`;
   }).join("")}</div>`).join("");
-  return `<div class="kbhead"><b>Hotkeys</b> <span class="muted">F12 hides</span><div class="muted">Click chart = risk level, drag it to move · Shift+click = target · Ctrl+click candle = its high/low · click a mover or press \` to switch ticker</div></div>${rows}
-    <div class="legend">^ = Ctrl · ⇧ = Shift · A+ = hold A ·<span class="key entry"></span>entry <span class="key exit"></span>exit <span class="key stop"></span>stop/target <span class="key level"></span>level <span class="key cancel"></span>cancel</div>`;
+  return `<div class="kbhead"><b>Hotkeys</b> <span class="muted">click a button or press the key · F12 hides</span><div class="muted">Click chart = risk level, drag it to move · Shift+click = target · Ctrl+click candle = its high/low · click a mover or press \` to switch ticker</div></div>${rows}`;
 }
 
 function fmtSize(x: number) {

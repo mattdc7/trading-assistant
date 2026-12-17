@@ -158,9 +158,29 @@ def test_stop_moves_tighten_only(make_engine):
     q(b, "ABC", "4.30", "4.30")
     assert e.stop_to("ABC", "BE") is None
     assert e._l("ABC").stops()[0].spec.stop == Dec("3.68")
-    assert e.move_stop("ABC", "3.50") == "stops only tighten"
+    assert e.move_stop("ABC", "3.50").startswith("stops only tighten")   # below break-even: refused
     assert e.stop_to("ABC", "1R") is None
     assert e._l("ABC").stops()[0].spec.stop == Dec("3.96")
+
+
+def test_stop_may_loosen_while_at_or_past_break_even(make_engine):
+    e, b, *_ = long_7_at_368(make_engine)[:2] + (None,)
+    e.set_target("ABC", price="9.99")
+    q(b, "ABC", "4.40", "4.40")
+    assert e.stop_to("ABC", "2R") is None                    # 4.24
+    assert e.move_stop("ABC", "3.90") is None                # looser, still above avg 3.68
+    assert e._l("ABC").stops()[0].spec.stop == Dec("3.90")
+    assert e.move_stop("ABC", "3.68") is None                # exactly break-even is allowed
+    assert e.move_stop("ABC", "3.67").startswith("stops only tighten")
+    assert e._l("ABC").stops()[0].spec.stop == Dec("3.68")
+
+
+def test_stop_below_break_even_stays_tighten_only(make_engine):
+    e, b, *_ = long_7_at_368(make_engine)[:2] + (None,)
+    e.set_target("ABC", price="9.99")
+    q(b, "ABC", "3.80", "3.80")
+    assert e.move_stop("ABC", "3.50") is None                # tighter than the 3.40 stop
+    assert e.move_stop("ABC", "3.45").startswith("stops only tighten")
 
 
 # ---- 9: race between a partial exit and a stop trigger --------------------------------

@@ -595,6 +595,9 @@ class Engine:
             self.trades[sym] = tr
         else:
             p.warnings.append(f"adding {p.shares} to {tr.held} at stop {tr.stop_price}")
+        for w in p.warnings:
+            if w.startswith("HALT RISK"):
+                self.alert("warn", sym, w)
         self._save(tr)
         self.risk.record_costs(sym, entries=1)
         tif = TIF.IOC if str(self.cfg.get("entry", {}).get("tif", "IOC")) == "IOC" else TIF.DAY
@@ -681,7 +684,9 @@ class Engine:
         return f"exiting {n}"
 
     def move_stop(self, sym: str, price) -> str | None:
-        """Tighten-only stop move (SPEC §6.3, §6.10). Returns an error string, or None when sent."""
+        """Stop move (SPEC §6.3, §6.10). Tighten-only, except (trader's rule 2026-12-16) a stop may loosen to any
+        level that is still at or past break-even, so the trade can never turn into a loss. Returns an error
+        string, or None when sent."""
         tr = self.trades.get(sym)
         if tr is None or tr.held == 0:
             return "no position"
@@ -689,8 +694,11 @@ class Engine:
         q = self.quote(sym)
         if q is None:
             return "no quote"
-        if not tr.no_auto_stop and tr.side.sign * (price - tr.stop_price) <= 0:
-            return "stops only tighten"
+        if price == tr.stop_price:
+            return "stop is already there"
+        looser = tr.side.sign * (price - tr.stop_price) < 0
+        if not tr.no_auto_stop and looser and tr.side.sign * (price - tr.avg) < 0:
+            return f"stops only tighten, or loosen while they stay at or past break-even ({tr.avg})"
         md = min_stop_distance(q, self.cfg)
         ok = price <= q.bid - md if tr.side is Side.LONG else price >= q.ask + md
         if not ok:
