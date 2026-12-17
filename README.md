@@ -30,7 +30,7 @@ Close the app by closing its window and the black console windows.
 
 ```bash
 pip install -r requirements.txt
-python -m pytest                       # 352 tests (SPEC §15 acceptance tests that belong to Phase 1, plus more)
+python -m pytest                       # 371 tests (SPEC §15 acceptance tests that belong to Phase 1, plus more)
 
 # Demo: simulated broker and synthetic prices, nothing reaches IBKR
 python -m engine.main --demo
@@ -71,6 +71,16 @@ Not yet done:
 - Exit fallback C (§6.5) and the 20:00 cancel of conditional entries (Phase 3).
 - Paper-mode offer after a daily lockout (§3), dragging the stop line, timeframe switching.
 - Phases 2–6.
+
+## Movers and halt bands (added 2026-12-16, confirmed with the trader)
+
+- `engine/movers.py`: every ticker up 15%+ is watched and recorded (5-sec and 1-min bars, signal log) whether
+  or not it is traded; up 30%+ makes it a mover. Each signal's outcome at 1/5/15/30 minutes is stored
+  (missed-opportunity log, `data/movers.sqlite`). Paper mode finds tickers with IBKR's top % gainers scanner.
+- `engine/halts.py`: LULD bands from the prior close (Tier 2: 10% above $3, 20% from $0.75 to $3, lesser of
+  $0.15/75% below $0.75; Tier 1 5% above $3; doubled 15:35-16:00 except Tier 2 above $3; overnight 20% with a
+  $1/$3 minimum). An entry is blocked when the stop (1R) is outside the live band on its side. A warning fires
+  if the band later moves inside an open position's stop; the stop itself is never moved for it.
 
 ## Decisions made where the spec was silent
 

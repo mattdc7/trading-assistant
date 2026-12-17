@@ -1,0 +1,131 @@
+"""LULD halt bands (Limit Up-Limit Down). Confirmed with the trader 2026-12-16.
+
+Regular hours (9:30-16:00 ET), per the LULD Plan (Amendment 18 doubling rules):
+- Percentage chosen by the PREVIOUS day's close, fixed for the day:
+    Tier 1 (S&P 500 / Russell 1000 / Tier 1 ETPs): >$3.00: 5%, $0.75-$3.00: 20%, <$0.75: lesser of $0.15 or 75%
+    Tier 2 (everything else):                     >$3.00: 10%, $0.75-$3.00: 20%, <$0.75: lesser of $0.15 or 75%
+- Doubled 15:35-16:00, except Tier 2 above $3.00. No doubling at the open.
+- Reference price: mean of trades over the last 5 minutes; it only moves when the new mean is >= 1% away.
+  The first reference of the day is the prior close (used until a 5-minute mean exists).
+- Bands = reference +/- percentage, rounded to the cent.
+- Limit state at a band for 15 s -> 5-minute pause.
+
+Overnight (21:00-04:00 ET, LULD overnight amendment, expected from 2026-12-06):
+- 20% below the lower and above the higher of (official close, last round-lot sale at 19:45), with a
+  minimum distance of $1.00 (close < $1) or $3.00 (close >= $1).
+
+Pre-market and 16:00-21:00: no LULD bands.
+
+These are computed by the app from trades, not read from the exchange. [VERIFY against official band
+messages if IBKR provides them.]
+"""
+from __future__ import annotations
+
+import datetime as dt
+from collections import deque
+from dataclasses import dataclass
+from decimal import ROUND_HALF_UP, Decimal
+
+from .models import ZERO, D, Side
+
+CENT = Decimal("0.01")
+
+
+def _r(x: Decimal) -> Decimal:
+    return x.quantize(CENT, rounding=ROUND_HALF_UP)
+
+
+@dataclass(frozen=True)
+class Bands:
+    lower: Decimal
+    upper: Decimal
+    reference: Decimal
+    pct_label: str                  # e.g. "10%", "20% x2", "$0.15"
+    kind: str                       # "regular" | "overnight"
+
+    def contains_stop(self, side: Side, stop: Decimal) -> bool:
+        """A stop is usable only if it sits strictly inside the band on its own side."""
+        return stop > self.lower if side is Side.LONG else stop < self.upper
+
+
+def regular_width(prev_close: Decimal, ref: Decimal, tier1: bool, doubled_window: bool, cfg) -> tuple[Decimal, str]:
+    """Distance from the reference price to each band during regular hours."""
+    h = cfg.halts
+    pc = D(prev_close)
+    if pc > D(h.tier_price_high):
+        pct = D(h.tier1_pct_above_3 if tier1 else h.tier2_pct_above_3)
+        double = doubled_window and tier1
+        width = ref * pct * (2 if double else 1)
+        return width, f"{pct * 100:.0f}%" + (" x2" if double else "")
+    if pc >= D(h.tier_price_low):
+        pct = D(h.pct_075_to_3)
+        width = ref * pct * (2 if doubled_window else 1)
+        return width, f"{pct * 100:.0f}%" + (" x2" if doubled_window else "")
+    width = min(D(h.sub_075_dollars), ref * D(h.sub_075_pct)) * (2 if doubled_window else 1)
+    return width, f"${width:.2f}"
+
+
+class LuldTracker:
+    """Per-ticker running reference price and bands."""
+
+    def __init__(self, symbol: str, cfg, tier1: bool = False):
+        self.symbol = symbol
+        self.cfg = cfg
+        self.tier1 = tier1
+        self.prev_close: Decimal | None = None
+        self.ref: Decimal | None = None
+        self.window: deque = deque()     # (ts, price)
+        self.window_sum = ZERO
+        self.day: dt.date | None = None
+        self.overnight_ref_consolidated: Decimal | None = None
+        self.last_regular_close: Decimal | None = None    # last 9:30-16:00 trade (stand-in for the official close)
+
+    def set_prev_close(self, pc) -> None:
+        self.prev_close = D(pc) if pc is not None else None
+
+    def on_trade(self, ts: float, et: dt.datetime, price: Decimal) -> None:
+        if self.day != et.date():
+            self.day = et.date()
+            self.ref = None
+            self.window.clear()
+            self.window_sum = ZERO
+        t = et.time()
+        if dt.time(19, 45) >= t >= dt.time(16, 0):
+            self.overnight_ref_consolidated = price       # last sale up to 19:45 for overnight bands
+        if not (dt.time(9, 30) <= t < dt.time(16, 0)):
+            return
+        self.last_regular_close = price
+        secs = int(self.cfg.halts.reference_window_s)
+        self.window.append((ts, price))
+        self.window_sum += price
+        while self.window and self.window[0][0] < ts - secs:
+            self.window_sum -= self.window.popleft()[1]
+        mean = self.window_sum / len(self.window)
+        if self.ref is None:
+            self.ref = self.prev_close if self.prev_close else mean
+        if abs(mean - self.ref) / self.ref >= D(self.cfg.halts.reference_move_pct):
+            self.ref = mean
+
+    def bands(self, et: dt.datetime) -> Bands | None:
+        if self.prev_close is None:
+            return None
+        t = et.time()
+        if dt.time(9, 30) <= t < dt.time(16, 0):
+            ref = self.ref or self.prev_close
+            doubled = t >= dt.time(15, 35)
+            width, label = regular_width(self.prev_close, ref, self.tier1, doubled, self.cfg)
+            return Bands(_r(max(CENT, ref - width)), _r(ref + width), ref, label, "regular")
+        if t >= dt.time(21, 0) or t < dt.time(4, 0):
+            close = self.last_regular_close or self.prev_close
+            cons = self.overnight_ref_consolidated or close
+            lo_ref, hi_ref = min(close, cons), max(close, cons)
+            pct = D(self.cfg.halts.overnight_pct)
+            min_w = D(self.cfg.halts.overnight_min_under_1) if close < 1 else D(self.cfg.halts.overnight_min)
+            lower = lo_ref - max(lo_ref * pct, min_w)
+            upper = hi_ref + max(hi_ref * pct, min_w)
+            return Bands(_r(max(CENT, lower)), _r(upper), close, f"{pct * 100:.0f}% overnight", "overnight")
+        return None
+
+    def tight_band(self) -> bool:
+        """Closed above $3.00: the tighter 10% (Tier 2) / 5% (Tier 1) band applies today."""
+        return self.prev_close is not None and self.prev_close > D(self.cfg.halts.tier_price_high)

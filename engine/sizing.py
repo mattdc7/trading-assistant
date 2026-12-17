@@ -58,7 +58,7 @@ def plan_entry(*, cfg, symbol: str, side: Side, big: bool, quote: Quote | None,
                trader_level: Decimal | None, ref_high: Decimal | None, ref_low: Decimal | None,
                risk, today: dt.date, buying_power: Decimal | None,
                entry_pending: bool = False, guard_blocked: str | None = None,
-               shortable_shares: int | None = None, connected: bool = True, add_to=None):
+               shortable_shares: int | None = None, connected: bool = True, add_to=None, halt_bands=None):
     """add_to: (stop, held, avg) of the open position when the entry key adds to it.
 
     An add uses the position's current stop as its risk level and is capped so that the total loss if
@@ -94,6 +94,10 @@ def plan_entry(*, cfg, symbol: str, side: Side, big: bool, quote: Quote | None,
     if side is Side.SHORT and not level > price:
         return Rejection("stop is below price: can't add to a short here" if add_to is not None
                          else "risk level is below price: that is a long, not a short")
+    if halt_bands is not None and not halt_bands.contains_stop(side, level):
+        edge = halt_bands.lower if side is Side.LONG else halt_bands.upper
+        return Rejection(f"halt band ({halt_bands.pct_label}) is tighter than 1R: "
+                         f"{'lower' if side is Side.LONG else 'upper'} band {edge} is inside the stop {level}")
     if abs(price - level) < min_stop_distance(quote, cfg):
         return Rejection(f"stop distance {abs(price - level)} is under the minimum {min_stop_distance(quote, cfg)}")
     cap = entry_cap(side, quote, cfg)
@@ -117,6 +121,8 @@ def plan_entry(*, cfg, symbol: str, side: Side, big: bool, quote: Quote | None,
     p = EntryPreview(side=side, risk_level=level, cap=cap, shares=shares, risk_dollars=risk_dollars,
                      per_share=per_share, size_reduced=reduced, auto_level=auto,
                      r_lines=r_lines(side, price, level))
+    if halt_bands is not None:
+        p.warnings.append(f"halt band {halt_bands.lower}-{halt_bands.upper} ({halt_bands.pct_label})")
     if reduced:
         p.warnings.append("size reduced")
     return p

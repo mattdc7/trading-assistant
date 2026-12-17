@@ -50,6 +50,33 @@ targets:
   default_r: 2
   default_size: 1.0               # 100%
 
+movers:                           # SPEC §11 discovery + trader request 2026-12-16
+  mover_pct: 0.30                 # a "mover": up 30% vs previous close at any point in the day
+  watch_pct: 0.15                 # start watching (and recording) at +15% so the run to 30% is captured
+  max_watched: 40                 # IBKR market data lines are limited (100 by default)
+  scan_interval_s: 30
+  watchlist: []                   # tickers always watched
+  hod_min_gap_s: 30               # log a new-HOD signal at most this often per ticker
+  outcome_horizons_s: [60, 300, 900, 1800]
+  db: data/movers.sqlite
+
+halts:                            # LULD (confirmed with the trader 2026-12-16); see engine/halts.py
+  enabled: true
+  tier_price_high: 3.00
+  tier_price_low: 0.75
+  tier1_pct_above_3: 0.05
+  tier2_pct_above_3: 0.10
+  pct_075_to_3: 0.20
+  sub_075_pct: 0.75
+  sub_075_dollars: 0.15
+  reference_window_s: 300
+  reference_move_pct: 0.01
+  overnight_pct: 0.20
+  overnight_min: 3.00
+  overnight_min_under_1: 1.00
+  tier1_symbols: []               # S&P 500 / Russell 1000 / Tier 1 ETPs; everything else is Tier 2
+  warn_doubling_at: "15:35"
+
 keys:
   debounce_ms: 150                # PLACEHOLDER
 

@@ -11,9 +11,12 @@
   .banner { padding: 6px 12px; font-weight: 600; }
   .banner.critical { background: #5c1a1a; color: #ffd6d6; }
   .hidden { display: none !important; }
-  main { flex: 1; display: grid; grid-template-columns: 1fr 1fr 340px; gap: 6px; padding: 6px; min-height: 0; }
+  main { flex: 1; display: grid; grid-template-columns: 1fr 1fr 420px; gap: 6px; padding: 6px; min-height: 0; }
   .panel { border: 2px solid #2f81f7; border-radius: 6px; overflow: hidden; min-height: 0; position: relative; }
-  .side { display: grid; grid-template-rows: auto 1fr; gap: 6px; min-height: 0; }
+  .side { display: grid; grid-template-rows: auto auto 1fr; gap: 6px; min-height: 0; }
+  #movers { background: #11161c; border-radius: 6px; padding: 8px; font-size: 12px; max-height: 220px; overflow: auto; }
+  #movers table { width: 100%; border-collapse: collapse; } #movers th { text-align: left; color: #7d8590; font-weight: 500; }
+  #movers td, #movers th { padding: 1px 4px; } .tight { background: #5c1a1a; color: #ffd6d6; border-radius: 3px; padding: 0 3px; font-size: 11px; }
   #hud { background: #11161c; border-radius: 6px; padding: 10px; }
   #hud h2 { margin: 0 0 4px; font-size: 18px; }
   #hud .big { font-size: 22px; font-weight: 600; }
@@ -39,7 +42,7 @@
   <main>
     <div class="panel" id="chart1m"></div>
     <div class="panel" id="chart5s"></div>
-    <div class="side"><div id="hud">Connecting to engine…</div><div id="alerts"></div></div>
+    <div class="side"><div id="hud">Connecting to engine…</div><div id="movers"></div><div id="alerts"></div></div>
   </main>
   <div id="buttons"></div>
   <div id="help" class="hidden"></div>

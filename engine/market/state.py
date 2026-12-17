@@ -69,8 +69,13 @@ class VwapSegment:
 
 
 class TickerState:
-    def __init__(self, symbol: str, clock: SessionClock, prev_close: Decimal | None = None):
+    def __init__(self, symbol: str, clock: SessionClock, prev_close: Decimal | None = None, cfg=None):
         self.symbol = symbol
+        self.luld = None
+        if cfg is not None and cfg.get("halts", {}).get("enabled", False):
+            from ..halts import LuldTracker
+            self.luld = LuldTracker(symbol, cfg, tier1=symbol in list(cfg.halts.tier1_symbols))
+            self.luld.set_prev_close(prev_close)
         self.clock = clock
         self.prev_close = prev_close
         self.quote: Quote | None = None
@@ -113,12 +118,23 @@ class TickerState:
         seg.pv += price * size
         seg.vol += size
         seg.points.append((int(ts), seg.value))
-        self.bars_5s.on_trade(ts, price, size)
-        self.bars_1m.on_trade(ts, price, size)
+        if self.luld is not None:
+            self.luld.on_trade(ts, et, price)
+        self.last_trade_ts = ts
+        self.completed = [(tf, b) for tf, b in (("5s", self.bars_5s.on_trade(ts, price, size)),
+                                                ("1m", self.bars_1m.on_trade(ts, price, size))) if b is not None]
 
     def _new_day(self, day: dt.date) -> None:
         self.day = day
         self.pm_high = self.pm_low = self.hod = self.lod = self.ah_high = self.ah_low = None
+
+    def set_prev_close(self, pc) -> None:
+        self.prev_close = D(pc) if pc is not None else None
+        if self.luld is not None:
+            self.luld.set_prev_close(self.prev_close)
+
+    def halt_bands(self, ts: float):
+        return self.luld.bands(self.clock.to_et(ts)) if self.luld is not None else None
 
     # ---- derived ------------------------------------------------------
     @property

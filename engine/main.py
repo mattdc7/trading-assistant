@@ -26,7 +26,7 @@ WS_PORT = 8766
 
 
 # ------------------------------------------------------------------ demo price feed
-async def demo_feed(broker, symbol: str, start: Decimal, seed: int) -> None:
+async def demo_feed(broker, symbol: str, start: Decimal, seed: int, quotes: bool = True) -> None:
     """Random walk with bursts, printed as trades and a 1-2 cent spread."""
     rnd = random.Random(seed)
     px = float(start)
@@ -39,7 +39,8 @@ async def demo_feed(broker, symbol: str, start: Decimal, seed: int) -> None:
         p = Decimal(f"{px:.2f}")
         spread = Decimal(rnd.choice(["0.01", "0.01", "0.02"]))
         broker.print_trade(symbol, p, rnd.randint(1, 30) * 100, ts=time.time())
-        broker.set_quote(symbol, p, p + spread, ts=time.time())
+        if quotes:
+            broker.set_quote(symbol, p, p + spread, ts=time.time())
         await asyncio.sleep(0.25)
 
 
@@ -124,7 +125,7 @@ def handle_command(engine: Engine, msg: dict) -> dict:
     return {"ok": False, "error": f"unknown command {c}"}
 
 
-async def ui_server(engine: Engine, symbols: list[str]) -> None:
+async def ui_server(engine: Engine, symbols: list[str], movers=None) -> None:
     clients: set = set()
 
     async def handler(ws):
@@ -156,6 +157,7 @@ async def ui_server(engine: Engine, symbols: list[str]) -> None:
                            "bar5s": m.bars_5s.current.to_json() if m.bars_5s.current else None,
                            "bar1m": m.bars_1m.current.to_json() if m.bars_1m.current else None,
                            "vwap": float(m.vwap) if m.vwap is not None else None,
+                           "movers": movers.snapshot() if movers is not None else [],
                            "alerts": [{"level": a.level, "symbol": a.symbol, "text": a.text, "ts": a.ts}
                                       for a in engine.alerts[-12:]]}
                 data = json.dumps(payload, default=str)
@@ -178,6 +180,7 @@ async def guard_loop(engine: Engine, interval: float) -> None:
 # ------------------------------------------------------------------ entry points
 async def run_demo(cfg, symbol: str) -> None:
     from .broker.sim import SimBroker
+    from .movers import MoverStore, MoverTracker, SimScanner
     from .risk.core import RiskEngine, RiskStore
     from .risk.service import LocalRiskClient
 
@@ -187,12 +190,35 @@ async def run_demo(cfg, symbol: str) -> None:
     broker.overnight_ok.add(symbol)                     # demo only: lets you try entries at any hour
     risk = LocalRiskClient(RiskEngine(cfg, RiskStore(":memory:")))
     engine = Engine(cfg, broker, risk, EngineStore(":memory:"))
-    last = seed_history(broker, symbol, Decimal(str(cfg.demo.start_price)), int(cfg.demo.seed))
+    start = Decimal(str(cfg.demo.start_price))
+    # Other demo movers: found by the simulated scanner and recorded although never traded.
+    others = {"RUNA": (Decimal("2.00"), Decimal("2.70")), "RUNB": (Decimal("3.40"), Decimal("4.60")),
+              "RUNC": (Decimal("0.90"), Decimal("1.05"))}
+    scanner = SimScanner()
+    tracker = MoverTracker(cfg, engine, scanner, MoverStore(":memory:"))
+    engine._m(symbol).set_prev_close((start * Decimal("0.7")).quantize(Decimal("0.01")))
+    scanner.set(symbol, start, (start * Decimal("0.7")).quantize(Decimal("0.01")))
+    for s_, (pc, px) in others.items():
+        scanner.set(s_, px, pc)
+    tracker.poll()
+    last = seed_history(broker, symbol, start, int(cfg.demo.seed))
     engine.start_day()
     engine.reconcile()
     engine.alert("info", None, "DEMO MODE: simulated broker and synthetic prices. No orders reach IBKR.")
-    await asyncio.gather(demo_feed(broker, symbol, last, int(cfg.demo.seed)), ui_server(engine, [symbol]),
-                         guard_loop(engine, float(cfg.guard.interval_s)))
+
+    async def scan_loop():
+        while True:
+            for s_ in others:
+                m = engine._m(s_)
+                if m.last is not None:
+                    scanner.set(s_, m.last, others[s_][0])
+            tracker.poll()
+            await asyncio.sleep(float(cfg.movers.scan_interval_s))
+
+    feeds = [demo_feed(broker, s_, px, int(cfg.demo.seed) + i + 1, quotes=False)
+             for i, (s_, (pc, px)) in enumerate(others.items())]
+    await asyncio.gather(demo_feed(broker, symbol, last, int(cfg.demo.seed)), *feeds, scan_loop(),
+                         ui_server(engine, [symbol], tracker), guard_loop(engine, float(cfg.guard.interval_s)))
 
 
 async def run_paper(cfg, symbol: str) -> None:
@@ -210,7 +236,25 @@ async def run_paper(cfg, symbol: str) -> None:
     if skew > float(cfg.ops.max_clock_skew_s):
         engine.ready = False
         engine.alert("critical", None, f"PC clock is {skew:.2f}s off IBKR time: trading blocked. Sync the clock.")
-    await asyncio.gather(ui_server(engine, [symbol]), guard_loop(engine, float(cfg.guard.interval_s)))
+    from .movers import IBKRScanner, MoverStore, MoverTracker
+    scanner = IBKRScanner(broker)
+    tracker = MoverTracker(cfg, engine, scanner, MoverStore(cfg.movers.db),
+                           subscribe=lambda s: None)            # scanner rows are already subscribed
+
+    async def scan_loop():
+        while True:
+            try:
+                await scanner.refresh()
+            except Exception:  # noqa: BLE001 - a failed scan must not stop trading
+                log.exception("scanner refresh failed")
+            m = engine._m(symbol)
+            if m.prev_close is None and broker.prev_close(symbol):
+                m.set_prev_close(broker.prev_close(symbol))
+            tracker.poll()
+            await asyncio.sleep(float(cfg.movers.scan_interval_s))
+
+    await asyncio.gather(ui_server(engine, [symbol], tracker), guard_loop(engine, float(cfg.guard.interval_s)),
+                         scan_loop())
 
 
 def main() -> None:
@@ -222,6 +266,8 @@ def main() -> None:
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO)
     cfg = load_config(a.config)
+    if a.symbol:
+        a.symbol = a.symbol.strip().upper()
     if a.paper:
         cfg["broker"]["mode"] = "ibkr_paper"
     if a.demo or cfg.broker.mode == "sim":

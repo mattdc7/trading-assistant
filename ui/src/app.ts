@@ -186,6 +186,7 @@ class App {
       if (t) for (const v of this.views) v.updateVwap(t, m.vwap);
       this.render(m.snapshot);
       this.renderAlerts(m.alerts);
+      this.renderMovers(m.movers || []);
     } else if (m.type === "result") {
       if (!m.ok) this.toast(`${m.cmd}: ${m.error}`, "warn");
       else if (m.info) this.toast(m.info, "info");
@@ -216,6 +217,8 @@ class App {
       v.line("pml", m.pm_low, "#8bc34a", "PM low", LineStyle.Dotted);
       v.line("ahh", m.ah_high, "#ffb74d", "AH high", LineStyle.Dotted);
       v.line("ahl", m.ah_low, "#ffb74d", "AH low", LineStyle.Dotted);
+      v.line("luld_up", s.halt?.upper, "#ff1744", `halt ${s.halt?.label ?? ""}`, LineStyle.Dashed, 2);
+      v.line("luld_dn", s.halt?.lower, "#ff1744", `halt ${s.halt?.label ?? ""}`, LineStyle.Dashed, 2);
       (m.reversion || []).forEach(([pct, price]: [number, number], i: number) =>
         v.line(`rev${i}`, price, REV_COLORS[i % REV_COLORS.length], `-${Math.round(pct * 100)}%`, LineStyle.SparseDotted));
       const pos = s.position;
@@ -269,6 +272,7 @@ class App {
     document.getElementById("hud")!.innerHTML = `
       <h2>${m.symbol} <span class="muted">${m.session ?? ""}</span></h2>
       <div class="big">${f2(m.last)} <span class="muted">${f2(m.bid)} × ${f2(m.ask)}</span></div>
+      <div>${s.halt ? `Halt band ${f2(s.halt.lower)} – ${f2(s.halt.upper)} (${s.halt.label})` : "No halt band this session"}${s.tight_band ? ' · <span class="tight">closed above $3: tight band</span>' : ""}</div>
       <div>Up on day ${pct(m.pct_up)} · down from high ${pct(m.pct_down_from_high)} · VWAP ${f2(m.vwap)}</div>
       <hr>
       ${p ? `
@@ -284,6 +288,16 @@ class App {
       <div>Sizing balance $${r.sizing_balance} · normal $${r.limits?.normal_risk} · big $${r.limits?.big_risk} · kill $${r.limits?.kill}</div>
       <div>Ticker loss $${r.ticker_loss} used / $${r.ticker_remaining} left</div>
       <div>Daily loss $${r.daily_loss} used / $${r.daily_remaining} left</div>`;
+  }
+
+  renderMovers(rows: any[]) {
+    const el = document.getElementById("movers")!;
+    const pct = (x: number | null) => (x == null ? "—" : `${(x * 100).toFixed(0)}%`);
+    el.innerHTML = `<table><tr><th>Ticker</th><th>Last</th><th>Up</th><th>Max</th><th>Halt band</th><th>Last signal</th></tr>${
+      rows.map((r) => `<tr class="${r.mover ? "" : "muted"}"><td>${r.symbol}${r.traded ? " ●" : ""}${r.tight_band ? ' <span class="tight" title="Closed above $3 yesterday: tight 10% halt band">10%</span>' : ""}</td>
+        <td>${r.last?.toFixed(2) ?? "—"}</td><td>${pct(r.pct)}</td><td>${pct(r.max_pct)}</td>
+        <td>${r.band ? `${r.band[0].toFixed(2)}–${r.band[1].toFixed(2)} (${r.band[2]})` : "none now"}</td>
+        <td>${r.last_signal.replace(/_/g, " ")}</td></tr>`).join("")}</table>`;
   }
 
   renderAlerts(alerts: any[]) {

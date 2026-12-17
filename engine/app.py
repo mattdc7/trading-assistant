@@ -78,6 +78,7 @@ class TickerUI:
     guard_strikes: int = 0
     guard_sticky: bool = False
     guard_first_seen: float = 0.0
+    band_warned: bool = False
     preview: object = None
 
 
@@ -136,6 +137,7 @@ class Engine:
         self.listeners: list[Callable[[str | None], None]] = []
         self._queue: list = []
         self._open_risk_sent: dict[str, Decimal] = {}
+        self.trade_hooks: list[Callable] = []       # (symbol, ts, price), e.g. the mover tracker
         self._depth = 0                     # >0 while handling an event or talking to the broker
         broker.set_listener(self.on_event)
 
@@ -145,7 +147,7 @@ class Engine:
 
     def _m(self, sym: str) -> TickerState:
         if sym not in self.markets:
-            self.markets[sym] = TickerState(sym, self.clock)
+            self.markets[sym] = TickerState(sym, self.clock, cfg=self.cfg)
         return self.markets[sym]
 
     def _l(self, sym: str) -> SymbolLedger:
@@ -214,6 +216,8 @@ class Engine:
         elif isinstance(ev, TradeEvent):
             sym = ev.symbol
             self._m(sym).on_trade(ev.ts, ev.price, ev.size)
+            for hook in self.trade_hooks:
+                hook(sym, ev.ts, ev.price)
         elif isinstance(ev, OrderUpdate):
             sym = ev.order.spec.symbol
             self._on_order_update(ev)
@@ -500,6 +504,15 @@ class Engine:
             self.alert("critical", sym, f"KILL: unrealized loss {-unreal:.2f} reached {kill}: full exit")
             self.full_exit(sym, reason="kill")
             return
+        # LULD: warn once each time the band moves inside the stop (the stop is never moved for it)
+        bands = self._m(sym).halt_bands(self.now())
+        inside = bands is not None and not bands.contains_stop(tr.side, tr.stop_price)
+        u = self._u(sym)
+        if inside and not u.band_warned:
+            edge = bands.lower if tr.side is Side.LONG else bands.upper
+            self.alert("warn", sym, f"halt band {edge} is now inside your stop {tr.stop_price}: "
+                                    "a halt could trigger before the stop can fill")
+        u.band_warned = inside
         # 6.8 app-triggered target
         if tr.target_price is not None and not tr.exit_all:
             hit = (q.bid >= tr.target_price) if tr.side is Side.LONG else (q.ask <= tr.target_price)
@@ -539,6 +552,7 @@ class Engine:
                           risk=self.risk, today=self.today(), buying_power=acct.buying_power,
                           entry_pending=bool(self._l(sym).entry_orders()), guard_blocked=u.guard_block,
                           shortable_shares=self.broker.shortable_shares(sym) if side is Side.SHORT else None,
+                          halt_bands=m.halt_bands(self.now()),
                           connected=self.ready and self.broker.connected)
 
     def enter(self, sym: str, side: Side, big: bool = False):
@@ -894,7 +908,11 @@ class Engine:
         led = self._l(sym)
         f = lambda x: None if x is None else float(x)
         st = self.risk.status(sym)
+        hb = m.halt_bands(self.now())
         out = {"market": m.snapshot(self.cfg.charts.reversion_tiers), "ready": self.ready,
+               "halt": None if hb is None else {"lower": f(hb.lower), "upper": f(hb.upper),
+                                                "label": hb.pct_label, "kind": hb.kind},
+               "tight_band": bool(m.luld and m.luld.tight_band()),
                "trader_level": f(u.trader_level), "target_size": float(u.target_size),
                "guard_block": u.guard_block, "risk": st, "position": None,
                "orders": [{"id": o.order_id, "role": o.role.value, "origin": o.origin, "qty": o.remaining,

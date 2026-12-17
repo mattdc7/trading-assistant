@@ -17,7 +17,7 @@ import asyncio
 import logging
 from decimal import Decimal
 
-from ib_async import IB, LimitOrder, Stock, StopLimitOrder
+from ib_async import IB, LimitOrder, ScannerSubscription, Stock, StopLimitOrder
 from ib_async import Order as IBOrder
 
 from ..models import ZERO, Action, BrokerOrder, D, Fill, OrderSpec, OrderStatus, OrderType, Quote, TIF
@@ -111,6 +111,8 @@ class IBKRPaperAdapter(BrokerAdapter):
         self._contracts: dict[str, Stock] = {}
         self._account = ""
         self._seen_exec: set[str] = set()
+        self._tbt: set[str] = set()
+        self._last_trade_key: dict[str, tuple] = {}
 
     # ---------------------------------------------------------- connection
     async def connect(self) -> None:
@@ -166,15 +168,45 @@ class IBKRPaperAdapter(BrokerAdapter):
         self._tickers[symbol] = self.ib.reqMktData(c, genericTickList="236")   # 236 = shortable shares
         if tick_by_tick:
             self.ib.reqTickByTickData(c, "AllLast")       # [VERIFY] slot limit for this account
+            self._tbt.add(symbol)
+
+    def unsubscribe(self, symbol: str) -> None:
+        if symbol in self._tickers and symbol not in self._tbt:
+            self.ib.cancelMktData(self.contract(symbol))
+            del self._tickers[symbol]
+
+    def prev_close(self, symbol: str):
+        t = self._tickers.get(symbol)
+        v = getattr(t, "close", None) if t else None
+        return D(v) if v and v == v and v > 0 else None
+
+    def last(self, symbol: str):
+        t = self._tickers.get(symbol)
+        v = getattr(t, "last", None) if t else None
+        return D(v) if v and v == v and v > 0 else None
+
+    async def scan_top_gainers(self, rows: int = 50) -> list[str]:
+        """IBKR top % gainers. [VERIFY coverage in pre-market and after-hours (SPEC §11)]"""
+        sub = ScannerSubscription(instrument="STK", locationCode="STK.US.MAJOR", scanCode="TOP_PERC_GAIN",
+                                  numberOfRows=rows)
+        data = await self.ib.reqScannerDataAsync(sub)
+        return [d.contractDetails.contract.symbol for d in data]
 
     def _on_tickers(self, tickers) -> None:
         for t in tickers:
             sym = t.contract.symbol
             if t.bid and t.ask and t.bid > 0 and t.ask > 0:
                 self._emit(QuoteEvent(sym, Quote(D(t.bid), D(t.ask), t.time.timestamp() if t.time else 0.0)))
-            for tbt in (t.tickByTicks or []):
-                if hasattr(tbt, "price") and hasattr(tbt, "size"):
-                    self._emit(TradeEvent(sym, tbt.time.timestamp(), D(tbt.price), int(tbt.size)))
+            if sym in self._tbt:
+                for tbt in (t.tickByTicks or []):
+                    if hasattr(tbt, "price") and hasattr(tbt, "size"):
+                        self._emit(TradeEvent(sym, tbt.time.timestamp(), D(tbt.price), int(tbt.size)))
+            elif t.last and t.last == t.last and t.last > 0 and t.time:
+                # Watched movers without a tick-by-tick slot: record from last-sale updates (coarser).
+                key = (t.last, t.lastSize, t.volume)
+                if self._last_trade_key.get(sym) != key:
+                    self._last_trade_key[sym] = key
+                    self._emit(TradeEvent(sym, t.time.timestamp(), D(t.last), int(t.lastSize or 0)))
 
     def shortable_shares(self, symbol: str) -> int | None:
         t = self._tickers.get(symbol)
