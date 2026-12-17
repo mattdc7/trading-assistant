@@ -47,7 +47,7 @@ stops:
   modify_latency_budget_ms: 100   # PLACEHOLDER: switch to fallback B if A is slower than a fresh order by more than this
 
 targets:
-  default_r: 2
+  default_r: 5                    # trader 2026-12-16: auto-close only at 5R (spec said 2R)
   default_size: 1.0               # 100%
 
 movers:                           # SPEC §11 discovery + trader request 2026-12-16

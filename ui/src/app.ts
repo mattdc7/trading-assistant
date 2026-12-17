@@ -3,7 +3,7 @@ import {
   CandlestickSeries, ColorType, createChart, createTextWatermark, CrosshairMode, IChartApi, IPriceLine,
   ISeriesApi, LineSeries, LineStyle, UTCTimestamp,
 } from "lightweight-charts";
-import { Action, HOTKEY_HELP, KeyRouter } from "./keys";
+import { Action, KeyRouter } from "./keys";
 
 const WS_URL = "ws://127.0.0.1:8766";
 const REV_COLORS = ["#7fb3ff", "#5ea0ff", "#a58bff", "#d27dff", "#ff7dc8", "#ff8a7a"]; // none match VWAP
@@ -32,6 +32,11 @@ class ChartView {
   vwapOld: ISeriesApi<"Line">;
   lines = new Map<string, IPriceLine>();
   data: Bar[] = [];
+  drag: { name: string; price: number } | null = null;
+  justDragged = 0;
+  draggable: () => [string, number][] = () => [];
+  onDragMove: (name: string, price: number) => void = () => {};
+  onDragEnd: (name: string, price: number) => void = () => {};
 
   constructor(el: HTMLElement, public tf: "5s" | "1m", symbol: string, onClick: (p: { price?: number; bar?: Bar; ctrl: boolean; shift: boolean }) => void) {
     this.chart = createChart(el, {
@@ -50,9 +55,55 @@ class ChartView {
     });
     this.vwapOld = this.chart.addSeries(LineSeries, { color: "rgba(245,197,66,0.35)", lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
     this.vwapNow = this.chart.addSeries(LineSeries, { color: VWAP_COLOR, lineWidth: 2, priceLineVisible: false, lastValueVisible: false, title: "VWAP" });
+    // Dragging a line: the pre-entry risk level (any direction) or a stop after entry (engine enforces tighten-only).
+    el.addEventListener("mousedown", (e) => {
+      if (e.button !== 0 || e.ctrlKey || e.shiftKey) return;
+      const y = e.clientY - el.getBoundingClientRect().top;
+      for (const [name, price] of this.draggable()) {
+        const c = this.candles.priceToCoordinate(price);
+        if (c !== null && Math.abs(c - y) <= 7) {
+          this.drag = { name, price };
+          this.chart.applyOptions({ handleScroll: false, handleScale: false });
+          el.style.cursor = "ns-resize";
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+      }
+    }, true);
+    window.addEventListener("mousemove", (e) => {
+      const y = e.clientY - el.getBoundingClientRect().top;
+      if (this.drag) {
+        const p = this.candles.coordinateToPrice(y);
+        if (p !== null) {
+          this.drag.price = Math.round((p as number) * 100) / 100;
+          const ln = this.lines.get(this.drag.name);
+          ln?.applyOptions({ price: this.drag.price });
+          this.onDragMove(this.drag.name, this.drag.price);
+        }
+        return;
+      }
+      if (e.target instanceof Node && el.contains(e.target)) {
+        const near = this.draggable().some(([, price]) => {
+          const c = this.candles.priceToCoordinate(price);
+          return c !== null && Math.abs(c - y) <= 7;
+        });
+        el.style.cursor = near ? "ns-resize" : "";
+      }
+    });
+    window.addEventListener("mouseup", () => {
+      if (!this.drag) return;
+      const d = this.drag;
+      this.drag = null;
+      this.justDragged = Date.now();
+      this.chart.applyOptions({ handleScroll: true, handleScale: true });
+      el.style.cursor = "";
+      this.onDragEnd(d.name, d.price);
+    });
     this.chart.subscribeClick((param) => {
       const ev = param.sourceEvent;
       if (!ev || !param.point) return;
+      if (Date.now() - this.justDragged < 300) return;      // the click that ends a drag
       const price = this.candles.coordinateToPrice(param.point.y) ?? undefined;
       const bar = param.time !== undefined ? (param.seriesData.get(this.candles) as Bar | undefined) : undefined;
       onClick({ price: price === null ? undefined : (price as number), bar, ctrl: ev.ctrlKey, shift: ev.shiftKey });
@@ -98,6 +149,7 @@ class ChartView {
   /** Keep a named horizontal line in sync; null removes it. */
   line(name: string, price: number | null | undefined, color: string, title: string, style = LineStyle.Solid, width: 1 | 2 | 3 = 1) {
     const cur = this.lines.get(name);
+    if (this.drag && this.drag.name === name) return;
     if (price === null || price === undefined || !isFinite(price)) {
       if (cur) { this.candles.removePriceLine(cur); this.lines.delete(name); }
       return;
@@ -119,6 +171,7 @@ class App {
   snap: Snapshot = null;
   keys = new KeyRouter(150);
   msgId = 0;
+  updateAvailable = false;
 
   constructor() {
     this.connect();
@@ -174,6 +227,14 @@ class App {
           new ChartView(document.getElementById("chart1m")!, "1m", m.symbol, click),
           new ChartView(document.getElementById("chart5s")!, "5s", m.symbol, click),
         ];
+        for (const v of this.views) {
+          v.draggable = () => this.draggableLines();
+          v.onDragMove = (name, price) => { for (const o of this.views) if (o !== v) o.lines.get(name)?.applyOptions({ price }); };
+          v.onDragEnd = (name, price) => {
+            if (name === "level") this.send("level", { price });
+            else if (name.startsWith("ord:")) this.send("stop", { price });
+          };
+        }
       }
       this.views[0].setBars(m.bars["1m"]);
       this.views[1].setBars(m.bars["5s"]);
@@ -187,6 +248,7 @@ class App {
       this.render(m.snapshot);
       this.renderAlerts(m.alerts);
       this.renderMovers(m.movers || []);
+      this.updateAvailable = !!m.update_available;
     } else if (m.type === "result") {
       if (!m.ok) this.toast(`${m.cmd}: ${m.error}`, "warn");
       else if (m.info) this.toast(m.info, "info");
@@ -195,8 +257,30 @@ class App {
     }
   }
 
+  draggableLines(): [string, number][] {
+    const s = this.snap;
+    if (!s) return [];
+    if (!s.position) {
+      const lvl = s.trader_level ?? this.autoLevel();
+      return lvl != null ? [["level", lvl]] : [];
+    }
+    return s.orders.filter((o: any) => o.role === "stop" && o.stop != null).map((o: any) => [`ord:${o.id}`, o.stop]);
+  }
+
+  autoLevel(): number | null {
+    const pv = this.snap?.previews;
+    if (pv?.short?.auto) return pv.short.level;
+    if (pv?.long?.auto) return pv.long.level;
+    return null;
+  }
+
   onChartClick(p: { price?: number; bar?: Bar; ctrl: boolean; shift: boolean }) {
     const last = this.snap?.market?.last;
+    if (!p.ctrl && !p.shift && p.price !== undefined && !this.snap?.position) {
+      // plain click before entry: risk level at the clicked price (drag it to adjust)
+      this.send("level", { price: Math.round(p.price * 100) / 100 });
+      return;
+    }
     if (p.ctrl && p.bar && last != null) {
       // that candle's high if above price, low if below (SPEC §8)
       const lvl = p.bar.high > last ? p.bar.high : p.bar.low;
@@ -262,6 +346,7 @@ class App {
       : r.daily_locked ? "DAILY LOCKOUT: live trading locked for the day"
       : r.ticker_locked ? `${m.symbol} locked for the day` : s.guard_block ? `Position guard: ${s.guard_block}` : "";
     this.banner(lockBanner, lockBanner ? "critical" : "");
+    document.getElementById("update")!.classList.toggle("hidden", !this.updateAvailable);
     const pv = s.previews;
     const pvRow = (side: string) => {
       const x = pv?.[side];
@@ -270,7 +355,9 @@ class App {
         : `<div>${side}: <b>${x.shares}</b> sh, stop ${f2(x.level)}${x.auto ? " (auto)" : ""}, cap ${f2(x.cap)}, risk $${f2(x.risk)}${x.warnings.length ? " · " + x.warnings.join(", ") : ""}</div>`;
     };
     document.getElementById("hud")!.innerHTML = `
-      <h2>${m.symbol} <span class="muted">${m.session ?? ""}</span></h2>
+      <h2>${m.symbol} <span class="muted">${m.session ?? ""}</span>
+        <span class="pctup ${m.pct_up == null ? "" : m.pct_up >= 0 ? "up" : "down"}" title="vs previous close">${m.pct_up == null ? "prev close unknown" : `${m.pct_up >= 0 ? "+" : ""}${(m.pct_up * 100).toFixed(1)}%`}</span></h2>
+      ${this.sharesBox(s)}
       <div class="big">${f2(m.last)} <span class="muted">${f2(m.bid)} × ${f2(m.ask)}</span></div>
       <div>${s.halt ? `Halt band ${f2(s.halt.lower)} – ${f2(s.halt.upper)} (${s.halt.label})` : "No halt band this session"}${s.tight_band ? ' · <span class="tight">closed above $3: tight band</span>' : ""}</div>
       <div>Up on day ${pct(m.pct_up)} · down from high ${pct(m.pct_down_from_high)} · VWAP ${f2(m.vwap)}</div>
@@ -280,14 +367,26 @@ class App {
         <div>Stop ${f2(p.stop)} · risk level ${f2(p.risk_level)} · R/share ${f2(p.r)}</div>
         <div>Open R ${p.open_r == null ? "—" : p.open_r.toFixed(2)} · unrealized $${f2(p.unrealized)} · realized $${f2(p.realized)}</div>
         <div>Target ${f2(p.target)} (${fmtSize(p.target_size)})${p.exit_all ? " · <b>EXITING</b>" : ""}</div>
-        ${pv?.[p.side] ? (pv[p.side].rejected ? `<div class="muted">Add: ${pv[p.side].rejected}</div>`
-          : `<div>Add: up to <b>${pv[p.side].shares}</b> sh at stop ${f2(pv[p.side].level)}, cap ${f2(pv[p.side].cap)}</div>`) : ""}
         <div class="muted">${s.orders.map((o: any) => `${o.origin} ${o.qty} @ ${f2(o.stop ?? o.limit)} [${o.status}${o.busy ? ", pending" : ""}]`).join("<br>")}</div>`
-      : `<div>Risk level ${f2(s.trader_level)} · target size ${fmtSize(s.target_size)}</div>${pvRow("long")}${pvRow("short")}`}
+      : `<div>Risk level ${f2(s.trader_level)} · target size ${fmtSize(s.target_size)}</div>`}
       <hr>
       <div>Sizing balance $${r.sizing_balance} · normal $${r.limits?.normal_risk} · big $${r.limits?.big_risk} · kill $${r.limits?.kill}</div>
       <div>Ticker loss $${r.ticker_loss} used / $${r.ticker_remaining} left</div>
       <div>Daily loss $${r.daily_loss} used / $${r.daily_remaining} left</div>`;
+  }
+
+  sharesBox(s: Snapshot): string {
+    const m = s.market, pv = s.previews || {};
+    const side = s.position ? s.position.side
+      : s.trader_level != null ? (s.trader_level < (m.ask ?? m.last) ? "long" : "short")
+      : pv.short?.auto ? "short" : pv.long?.auto ? "long" : null;
+    if (!side) return `<div class="sharesbox muted">Click the chart to set a risk level</div>`;
+    const x = pv[side];
+    if (!x) return "";
+    const what = s.position ? "Can add" : `Shares allowed (${side})`;
+    if (x.rejected) return `<div class="sharesbox blocked"><div class="lbl">${what}</div><div class="n">0</div><div class="why">${x.rejected}</div></div>`;
+    return `<div class="sharesbox ${side}"><div class="lbl">${what}</div><div class="n">${x.shares}</div>
+      <div class="why">stop ${x.level.toFixed(2)} · cap ${x.cap.toFixed(2)} · risk $${x.risk.toFixed(2)}${x.warnings.length ? " · " + x.warnings.join(", ") : ""}</div></div>`;
   }
 
   renderMovers(rows: any[]) {
@@ -321,8 +420,7 @@ class App {
   }
 
   buildHelp() {
-    document.getElementById("help")!.innerHTML =
-      `<h3>Hotkeys (F12)</h3><table>${HOTKEY_HELP.map(([k, d]) => `<tr><td><kbd>${k}</kbd></td><td>${d}</td></tr>`).join("")}</table>`;
+    document.getElementById("help")!.innerHTML = keyboardMap();
   }
 
   buildButtons() {
@@ -332,7 +430,7 @@ class App {
       ["Stop BE", { kind: "stop", which: "BE" }], ["Stop 1R", { kind: "stop", which: "1R" }],
       ["Slide", { kind: "stop", which: "slide" }], ["Sell ½", { kind: "exit_partial", fraction: 0.5 }],
       ["Sell ¼", { kind: "exit_partial", fraction: 0.25 }], ["Close", { kind: "exit_full" }],
-      ["Target 2R", { kind: "target", r: 2 }], ["Target size", { kind: "target_size" }],
+      ["Target 5R", { kind: "target", r: 5 as any }], ["Target size", { kind: "target_size" }],
       ["Esc", { kind: "escape" }], ["PANIC", { kind: "panic", all: false }],
     ];
     const el = document.getElementById("buttons")!;
@@ -353,6 +451,38 @@ class App {
     ack.onclick = () => this.send("guard_ack");
     el.appendChild(ack);
   }
+}
+
+// On-screen keyboard: every hotkey drawn on its real key (US layout), coloured by kind.
+const KEYMAP: Record<string, [string, string]> = {
+  Esc: ["Clear level / cancel entry", "cancel"], F1: ["Panel 1", "nav"], F2: ["Panel 2", "nav"], F3: ["Panel 3", "nav"],
+  F4: ["Panel 4", "nav"], F5: ["Panel 5", "nav"], F6: ["Panel 6", "nav"], F12: ["This map", "nav"],
+  "`": ["Type ticker", "nav"], "1": ["Stop 1R · Ctrl: target 1R", "stop"], "2": ["Stop 2R · Ctrl: target 2R", "stop"],
+  "3": ["Stop 3R · Ctrl: target 3R", "stop"],
+  Q: ["HOD", "level"], W: ["PM high", "level"], E: ["1-min high", "level"], R: ["Sell ½ · Shift ¼ · A+R close", "exit"],
+  T: ["Arm trigger", "entry"],
+  A: ["Hold: modifier", "mod"], S: ["A+S short · Shift big", "entry"], D: ["(gap)", "none"], F: ["A+F long · Shift big", "entry"],
+  G: ["Slide stop", "stop"],
+  Z: ["LOD", "level"], X: ["PM low · Ctrl: PANIC", "level"], C: ["1-min low", "level"], V: ["Target size", "stop"],
+  B: ["Stop to BE", "stop"],
+};
+const ROWS: string[][] = [
+  ["Esc", "F1", "F2", "F3", "F4", "F5", "F6", "", "", "", "", "", "F12"],
+  ["`", "1", "2", "3", "4", "5"],
+  ["Tab", "Q", "W", "E", "R", "T"],
+  ["Caps", "A", "S", "D", "F", "G"],
+  ["Shift", "Z", "X", "C", "V", "B"],
+  ["Ctrl"],
+];
+function keyboardMap(): string {
+  const rows = ROWS.map((r, i) => `<div class="kbrow" style="margin-left:${[0, 0, 18, 26, 40, 0][i]}px">${r.map((k) => {
+    if (!k) return `<div class="key blank"></div>`;
+    const [desc, kind] = KEYMAP[k] ?? ["", "none"];
+    const wide = ["Tab", "Caps", "Shift", "Ctrl"].includes(k) ? " wide" : "";
+    return `<div class="key ${kind}${wide}"><b>${k}</b><span>${desc}</span></div>`;
+  }).join("")}</div>`).join("");
+  return `<div class="kbhead"><b>Hotkeys</b> <span class="muted">F12 hides · click chart = risk level · drag the line to move it · Shift+click = target · Ctrl+click candle = its high/low</span></div>${rows}
+    <div class="legend"><span class="key entry"></span>entry <span class="key exit"></span>exit <span class="key stop"></span>stop/target <span class="key level"></span>level <span class="key cancel"></span>cancel</div>`;
 }
 
 function fmtSize(x: number) {

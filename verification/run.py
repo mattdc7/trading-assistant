@@ -10,7 +10,7 @@ Usage (IB Gateway paper running, API enabled on port 4002):
     python -m verification.run modify_rate --symbol F  # 6: order-modification rate limit
     python -m verification.run tbt_slots                  # 7: tick-by-tick slot limit
 
-Each test appends a dated result line to docs/verification.md. Run 1-5 in each session (pre-market,
+Each test appends a dated result line to data/verification-results.md. Run 1-5 in each session (pre-market,
 regular, after-hours, overnight) since the answers can differ by session. Use a liquid, cheap stock:
 every test trades 1 share and flattens it.
 
@@ -32,11 +32,13 @@ from engine.broker.ibkr import check_paper_accounts
 from engine.config import load_config
 from engine.sessions import SessionClock
 
-DOC = Path(__file__).resolve().parent.parent / "docs" / "verification.md"
+# Results go to data/ (not tracked by git) so a local test run never blocks updates from GitHub.
+DOC = Path(__file__).resolve().parent.parent / "data" / "verification-results.md"
 
 
 def record(test: str, session: str, result: str, detail: str) -> None:
     line = f"| {dt.datetime.now():%Y-%m-%d %H:%M} | {test} | {session} | {result} | {detail} |\n"
+    DOC.parent.mkdir(parents=True, exist_ok=True)
     with DOC.open("a") as f:
         f.write(line)
     print(line.strip())

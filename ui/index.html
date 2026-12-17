@@ -29,8 +29,26 @@
   #buttons { display: flex; flex-wrap: wrap; gap: 4px; padding: 6px; border-top: 1px solid #1b2229; }
   button { background: #21262d; color: #c9d1d9; border: 1px solid #30363d; border-radius: 4px; padding: 4px 8px; cursor: pointer; }
   button.danger { background: #8e1519; border-color: #da3633; color: #fff; }
-  #help { position: fixed; top: 40px; left: 50%; transform: translateX(-50%); background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 12px 18px; z-index: 10; box-shadow: 0 8px 30px #000a; }
-  #help td { padding: 2px 10px 2px 0; }
+  .banner.info { background: #12324f; color: #cfe6ff; }
+  #help { background: #11161c; border-top: 1px solid #1b2229; padding: 6px 10px; }
+  .kbhead { margin-bottom: 4px; font-size: 12px; }
+  .kbrow { display: flex; gap: 4px; margin-bottom: 4px; }
+  .key { width: 84px; height: 36px; border-radius: 5px; background: #1b2229; border: 1px solid #2b333c; padding: 2px 5px; font-size: 10px; line-height: 1.1; overflow: hidden; }
+  .key b { display: block; font-size: 12px; color: #e6edf3; } .key span { color: #aeb7c0; }
+  .key.wide { width: 60px; } .key.blank { visibility: hidden; width: 40px; }
+  .key.entry { background: #0f3d2e; border-color: #1f7a55; } .key.exit { background: #4a1f1f; border-color: #8e3a3a; }
+  .key.stop { background: #1d2f4f; border-color: #3a5d99; } .key.level { background: #3d3214; border-color: #8a6d1f; }
+  .key.cancel { background: #33263f; border-color: #6c4a8a; } .key.mod { background: #2b333c; border-color: #57606a; }
+  .legend { font-size: 11px; color: #8b949e; display: flex; gap: 6px; align-items: center; }
+  .legend .key { width: 12px; height: 12px; padding: 0; display: inline-block; }
+  .pctup { font-size: 20px; font-weight: 700; margin-left: 8px; padding: 0 6px; border-radius: 4px; }
+  .pctup.up { color: #26a69a; background: #0f2e27; } .pctup.down { color: #ef5350; background: #3a1616; }
+  .sharesbox { margin: 8px 0; padding: 8px 10px; border-radius: 6px; background: #161d25; border: 1px solid #2b333c; }
+  .sharesbox .lbl { color: #8b949e; font-size: 12px; } .sharesbox .n { font-size: 34px; font-weight: 800; line-height: 1.1; }
+  .sharesbox .why { font-size: 12px; color: #aeb7c0; }
+  .sharesbox.long { border-color: #1f7a55; } .sharesbox.long .n { color: #26a69a; }
+  .sharesbox.short { border-color: #8e3a3a; } .sharesbox.short .n { color: #ef5350; }
+  .sharesbox.blocked .n { color: #7d8590; } .sharesbox.blocked .why { color: #e3b341; }
   kbd { background: #30363d; border-radius: 3px; padding: 1px 5px; }
   #toasts { position: fixed; bottom: 50px; right: 12px; display: flex; flex-direction: column; gap: 6px; z-index: 11; }
   .toast { background: #161b22; border: 1px solid #30363d; border-radius: 6px; padding: 6px 10px; max-width: 420px; }
@@ -39,13 +57,14 @@
 </head>
 <body>
   <div id="banner" class="banner hidden"></div>
+  <div id="update" class="banner info hidden">A new version is on GitHub. It installs the next time you open the app (close it when you're flat).</div>
   <main>
     <div class="panel" id="chart1m"></div>
     <div class="panel" id="chart5s"></div>
     <div class="side"><div id="hud">Connecting to engine…</div><div id="movers"></div><div id="alerts"></div></div>
   </main>
+  <div id="help"></div>
   <div id="buttons"></div>
-  <div id="help" class="hidden"></div>
   <div id="toasts"></div>
   <script src="dist/app.js"></script>
 </body>

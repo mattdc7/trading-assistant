@@ -94,7 +94,7 @@ def test_20_not_near_hod_still_needs_level(make_engine):
 
 
 # ---- entry, stop, default target (17) ------------------------------------------------
-def test_entry_places_stop_and_2r_target(make_engine):
+def test_entry_places_stop_and_5r_target(make_engine):
     e, b, r, c, p = long_7_at_368(make_engine)
     assert isinstance(p, EntryPreview)
     tr = e.trades["ABC"]
@@ -102,7 +102,7 @@ def test_entry_places_stop_and_2r_target(make_engine):
     stops = e._l("ABC").stops()
     assert len(stops) == 1 and stops[0].spec.qty == 7 and stops[0].spec.stop == Dec("3.40")
     assert stops[0].spec.order_type is OrderType.STP_LMT and stops[0].spec.outside_rth
-    assert tr.target_price == Dec("4.24") and tr.target_size == 1      # test 17
+    assert tr.target_price == Dec("5.08") and tr.target_size == 1      # test 17, changed to 5R by the trader
 
 
 def test_08_second_entry_key_does_nothing(make_engine):

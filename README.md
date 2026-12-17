@@ -82,6 +82,14 @@ Not yet done:
   $1/$3 minimum). An entry is blocked when the stop (1R) is outside the live band on its side. A warning fires
   if the band later moves inside an open position's stop; the stop itself is never moved for it.
 
+## Trader changes to the spec (2026-12-16)
+
+- The automatic target is **5R** (spec: 2R). Ctrl+1/2/3 still set a closer target if you choose to.
+- Plain click on the chart sets the risk level before entry, and the level line can be dragged anywhere
+  before entry. After entry, dragging the stop line obeys tighten-only.
+- The launchers download and install any new version from GitHub when the app starts. A banner shows when a
+  newer version appears while the app is open; it never restarts itself mid-session.
+
 ## Decisions made where the spec was silent
 
 1. **Minimum stop distance** is measured from the current bid/ask (the touch), not the entry cap. Stricter.

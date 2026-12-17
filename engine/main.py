@@ -158,6 +158,7 @@ async def ui_server(engine: Engine, symbols: list[str], movers=None) -> None:
                            "bar1m": m.bars_1m.current.to_json() if m.bars_1m.current else None,
                            "vwap": float(m.vwap) if m.vwap is not None else None,
                            "movers": movers.snapshot() if movers is not None else [],
+                           "update_available": UPDATE["available"],
                            "alerts": [{"level": a.level, "symbol": a.symbol, "text": a.text, "ts": a.ts}
                                       for a in engine.alerts[-12:]]}
                 data = json.dumps(payload, default=str)
@@ -169,6 +170,30 @@ async def ui_server(engine: Engine, symbols: list[str], movers=None) -> None:
 
     async with websockets.serve(handler, "127.0.0.1", WS_PORT):
         await pusher()
+
+
+UPDATE = {"available": False}
+
+
+async def update_watch(interval: float = 300.0) -> None:
+    """Checks GitHub for a newer version. The app never updates itself mid-session (an engine restart
+    with a position open is a risk); the launchers install updates on the next start."""
+    import subprocess
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+
+    def check() -> bool:
+        subprocess.run(["git", "fetch", "-q", "origin"], cwd=root, timeout=60, check=True)
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True).stdout.strip()
+        remote = subprocess.run(["git", "rev-parse", "@{u}"], cwd=root, capture_output=True, text=True).stdout.strip()
+        return bool(remote) and head != remote
+
+    while True:
+        try:
+            UPDATE["available"] = await asyncio.to_thread(check)
+        except Exception:  # noqa: BLE001 - no git / no network: just don't show the banner
+            pass
+        await asyncio.sleep(interval)
 
 
 async def guard_loop(engine: Engine, interval: float) -> None:
@@ -218,7 +243,8 @@ async def run_demo(cfg, symbol: str) -> None:
     feeds = [demo_feed(broker, s_, px, int(cfg.demo.seed) + i + 1, quotes=False)
              for i, (s_, (pc, px)) in enumerate(others.items())]
     await asyncio.gather(demo_feed(broker, symbol, last, int(cfg.demo.seed)), *feeds, scan_loop(),
-                         ui_server(engine, [symbol], tracker), guard_loop(engine, float(cfg.guard.interval_s)))
+                         ui_server(engine, [symbol], tracker), guard_loop(engine, float(cfg.guard.interval_s)),
+                         update_watch())
 
 
 async def run_paper(cfg, symbol: str) -> None:
@@ -254,7 +280,7 @@ async def run_paper(cfg, symbol: str) -> None:
             await asyncio.sleep(float(cfg.movers.scan_interval_s))
 
     await asyncio.gather(ui_server(engine, [symbol], tracker), guard_loop(engine, float(cfg.guard.interval_s)),
-                         scan_loop())
+                         scan_loop(), update_watch())
 
 
 def main() -> None:
