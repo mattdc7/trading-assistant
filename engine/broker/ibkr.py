@@ -165,8 +165,9 @@ class IBKRPaperAdapter(BrokerAdapter):
 
     def subscribe(self, symbol: str, tick_by_tick: bool = True) -> None:
         c = self.contract(symbol)
-        self._tickers[symbol] = self.ib.reqMktData(c, genericTickList="236")   # 236 = shortable shares
-        if tick_by_tick:
+        if symbol not in self._tickers:
+            self._tickers[symbol] = self.ib.reqMktData(c, genericTickList="236")   # 236 = shortable shares
+        if tick_by_tick and symbol not in self._tbt:
             self.ib.reqTickByTickData(c, "AllLast")       # [VERIFY] slot limit for this account
             self._tbt.add(symbol)
 

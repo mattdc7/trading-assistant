@@ -11,9 +11,13 @@
   .banner { padding: 6px 12px; font-weight: 600; }
   .banner.critical { background: #5c1a1a; color: #ffd6d6; }
   .hidden { display: none !important; }
-  main { flex: 1; display: grid; grid-template-columns: 1fr 1fr 420px; gap: 6px; padding: 6px; min-height: 0; }
+  main { flex: 1; display: grid; grid-template-columns: 1fr 1fr 430px; gap: 6px; padding: 6px; min-height: 0; }
   .panel { border: 2px solid #2f81f7; border-radius: 6px; overflow: hidden; min-height: 0; position: relative; }
-  .side { display: grid; grid-template-rows: auto auto 1fr; gap: 6px; min-height: 0; }
+  .side { display: flex; flex-direction: column; gap: 6px; min-height: 0; overflow-y: auto; }
+  #alerts { flex: 1; min-height: 80px; }
+  .mrow { cursor: pointer; } .mrow:hover td { background: #1b2229; } .mrow.sel td { background: #1d2f4f; }
+  #tickerbox { position: fixed; top: 30%; left: 50%; transform: translateX(-50%); font-size: 28px; padding: 10px 14px; width: 280px;
+    background: #161b22; color: #e6edf3; border: 2px solid #2f81f7; border-radius: 8px; text-transform: uppercase; z-index: 20; }
   #movers { background: #11161c; border-radius: 6px; padding: 8px; font-size: 12px; max-height: 220px; overflow: auto; }
   #movers table { width: 100%; border-collapse: collapse; } #movers th { text-align: left; color: #7d8590; font-weight: 500; }
   #movers td, #movers th { padding: 1px 4px; } .tight { background: #5c1a1a; color: #ffd6d6; border-radius: 3px; padding: 0 3px; font-size: 11px; }
@@ -30,12 +34,12 @@
   button { background: #21262d; color: #c9d1d9; border: 1px solid #30363d; border-radius: 4px; padding: 4px 8px; cursor: pointer; }
   button.danger { background: #8e1519; border-color: #da3633; color: #fff; }
   .banner.info { background: #12324f; color: #cfe6ff; }
-  #help { background: #11161c; border-top: 1px solid #1b2229; padding: 6px 10px; }
+  #help { background: #11161c; border-radius: 6px; padding: 8px; }
   .kbhead { margin-bottom: 4px; font-size: 12px; }
-  .kbrow { display: flex; gap: 4px; margin-bottom: 4px; }
-  .key { width: 84px; height: 36px; border-radius: 5px; background: #1b2229; border: 1px solid #2b333c; padding: 2px 5px; font-size: 10px; line-height: 1.1; overflow: hidden; }
-  .key b { display: block; font-size: 12px; color: #e6edf3; } .key span { color: #aeb7c0; }
-  .key.wide { width: 60px; } .key.blank { visibility: hidden; width: 40px; }
+  .kbrow { display: flex; gap: 3px; margin-bottom: 3px; }
+  .key { width: 62px; height: 40px; border-radius: 5px; background: #1b2229; border: 1px solid #2b333c; padding: 2px 5px; font-size: 10px; line-height: 1.1; overflow: hidden; }
+  .key b { display: block; font-size: 12px; color: #e6edf3; } .key span { font-size: 9.5px; } .key span { color: #aeb7c0; }
+  .key.wide { width: 40px; } .key.wide b { font-size: 10px; color: #7d8590; } .key.blank { visibility: hidden; width: 40px; }
   .key.entry { background: #0f3d2e; border-color: #1f7a55; } .key.exit { background: #4a1f1f; border-color: #8e3a3a; }
   .key.stop { background: #1d2f4f; border-color: #3a5d99; } .key.level { background: #3d3214; border-color: #8a6d1f; }
   .key.cancel { background: #33263f; border-color: #6c4a8a; } .key.mod { background: #2b333c; border-color: #57606a; }
@@ -61,10 +65,10 @@
   <main>
     <div class="panel" id="chart1m"></div>
     <div class="panel" id="chart5s"></div>
-    <div class="side"><div id="hud">Connecting to engine…</div><div id="movers"></div><div id="alerts"></div></div>
+    <div class="side"><div id="hud">Connecting to engine…</div><div id="movers"></div><div id="help"></div><div id="alerts"></div></div>
   </main>
-  <div id="help"></div>
   <div id="buttons"></div>
+  <input id="tickerbox" class="hidden" placeholder="Ticker, then Enter" spellcheck="false">
   <div id="toasts"></div>
   <script src="dist/app.js"></script>
 </body>

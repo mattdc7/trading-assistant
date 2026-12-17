@@ -125,48 +125,62 @@ def handle_command(engine: Engine, msg: dict) -> dict:
     return {"ok": False, "error": f"unknown command {c}"}
 
 
-async def ui_server(engine: Engine, symbols: list[str], movers=None) -> None:
-    clients: set = set()
+async def ui_server(engine: Engine, symbols: list[str], movers=None, on_focus=None) -> None:
+    """Each window shows one focused ticker; it can switch with {"cmd": "focus", "symbol": ...}."""
+    clients: dict = {}                                   # websocket -> focused symbol
+
+    async def send_init(ws, s):
+        await ws.send(json.dumps({"type": "init", "symbol": s, "bars": bars_payload(engine, s),
+                                  "snapshot": engine.snapshot(s)}, default=str))
 
     async def handler(ws):
-        clients.add(ws)
+        clients[ws] = symbols[0]
         try:
-            for s in symbols:
-                await ws.send(json.dumps({"type": "init", "symbol": s, "bars": bars_payload(engine, s),
-                                          "snapshot": engine.snapshot(s)}, default=str))
+            await send_init(ws, symbols[0])
             async for raw in ws:
                 msg = json.loads(raw)
-                try:
-                    res = handle_command(engine, msg)
-                except Exception as e:  # noqa: BLE001 - report to the UI, keep serving
-                    log.exception("command failed")
-                    res = {"ok": False, "error": str(e)}
+                if msg.get("cmd") == "focus":
+                    s = str(msg.get("symbol", "")).strip().upper()
+                    if not s.isalnum() or len(s) > 6:
+                        res = {"ok": False, "error": f"not a ticker: {s!r}"}
+                    else:
+                        if on_focus is not None:
+                            on_focus(s)
+                        clients[ws] = s
+                        await send_init(ws, s)
+                        res = {"ok": True, "info": f"showing {s}"}
+                else:
+                    try:
+                        res = handle_command(engine, msg)
+                    except Exception as e:  # noqa: BLE001 - report to the UI, keep serving
+                        log.exception("command failed")
+                        res = {"ok": False, "error": str(e)}
                 await ws.send(json.dumps({"type": "result", "cmd": msg.get("cmd"), "id": msg.get("id"), **res},
                                          default=str))
         finally:
-            clients.discard(ws)
+            clients.pop(ws, None)
 
     async def pusher():
         while True:
             await asyncio.sleep(0.2)
             if not clients:
                 continue
-            for s in symbols:
-                m = engine._m(s)
-                payload = {"type": "update", "symbol": s, "snapshot": engine.snapshot(s),
-                           "bar5s": m.bars_5s.current.to_json() if m.bars_5s.current else None,
-                           "bar1m": m.bars_1m.current.to_json() if m.bars_1m.current else None,
-                           "vwap": float(m.vwap) if m.vwap is not None else None,
-                           "movers": movers.snapshot() if movers is not None else [],
-                           "update_available": UPDATE["available"],
-                           "alerts": [{"level": a.level, "symbol": a.symbol, "text": a.text, "ts": a.ts}
-                                      for a in engine.alerts[-12:]]}
-                data = json.dumps(payload, default=str)
-                for ws in list(clients):
-                    try:
-                        await ws.send(data)
-                    except Exception:  # noqa: BLE001
-                        clients.discard(ws)
+            mv = movers.snapshot() if movers is not None else []
+            alerts = [{"level": a.level, "symbol": a.symbol, "text": a.text, "ts": a.ts} for a in engine.alerts[-12:]]
+            cache: dict = {}
+            for ws, s in list(clients.items()):
+                if s not in cache:
+                    m = engine._m(s)
+                    cache[s] = json.dumps({"type": "update", "symbol": s, "snapshot": engine.snapshot(s),
+                                           "bar5s": m.bars_5s.current.to_json() if m.bars_5s.current else None,
+                                           "bar1m": m.bars_1m.current.to_json() if m.bars_1m.current else None,
+                                           "vwap": float(m.vwap) if m.vwap is not None else None,
+                                           "movers": mv, "update_available": UPDATE["available"],
+                                           "alerts": alerts}, default=str)
+                try:
+                    await ws.send(cache[s])
+                except Exception:  # noqa: BLE001
+                    clients.pop(ws, None)
 
     async with websockets.serve(handler, "127.0.0.1", WS_PORT):
         await pusher()
@@ -225,6 +239,8 @@ async def run_demo(cfg, symbol: str) -> None:
     scanner.set(symbol, start, (start * Decimal("0.7")).quantize(Decimal("0.01")))
     for s_, (pc, px) in others.items():
         scanner.set(s_, px, pc)
+        broker.shortable[s_] = 1_000_000
+        broker.overnight_ok.add(s_)
     tracker.poll()
     last = seed_history(broker, symbol, start, int(cfg.demo.seed))
     engine.start_day()
@@ -240,7 +256,7 @@ async def run_demo(cfg, symbol: str) -> None:
             tracker.poll()
             await asyncio.sleep(float(cfg.movers.scan_interval_s))
 
-    feeds = [demo_feed(broker, s_, px, int(cfg.demo.seed) + i + 1, quotes=False)
+    feeds = [demo_feed(broker, s_, px, int(cfg.demo.seed) + i + 1)
              for i, (s_, (pc, px)) in enumerate(others.items())]
     await asyncio.gather(demo_feed(broker, symbol, last, int(cfg.demo.seed)), *feeds, scan_loop(),
                          ui_server(engine, [symbol], tracker), guard_loop(engine, float(cfg.guard.interval_s)),
@@ -279,7 +295,16 @@ async def run_paper(cfg, symbol: str) -> None:
             tracker.poll()
             await asyncio.sleep(float(cfg.movers.scan_interval_s))
 
-    await asyncio.gather(ui_server(engine, [symbol], tracker), guard_loop(engine, float(cfg.guard.interval_s)),
+    focused: set = {symbol}
+
+    def on_focus(s: str) -> None:
+        if s not in focused:
+            focused.add(s)
+            broker.subscribe(s)                          # quotes + tick-by-tick for a ticker you open
+            if engine._m(s).prev_close is None:
+                tracker.add_watch(s)
+
+    await asyncio.gather(ui_server(engine, [symbol], tracker, on_focus), guard_loop(engine, float(cfg.guard.interval_s)),
                          scan_loop(), update_watch())
 
 

@@ -185,6 +185,13 @@ class App {
     window.addEventListener("blur", () => this.keys.keyUp({ code: "KeyA" }));
     this.buildHelp();
     this.buildButtons();
+    const box = document.getElementById("tickerbox") as HTMLInputElement;
+    box.addEventListener("keydown", (e) => {
+      e.stopPropagation();
+      if (e.key === "Enter") { this.focus(box.value.trim().toUpperCase()); box.classList.add("hidden"); }
+      if (e.key === "Escape") box.classList.add("hidden");
+    });
+    box.addEventListener("blur", () => box.classList.add("hidden"));
   }
 
   connect() {
@@ -212,7 +219,7 @@ class App {
       case "panic": return this.send("panic", { all: a.all });
       case "help": return document.getElementById("help")!.classList.toggle("hidden");
       case "focus": return; // Phase 1 has one panel
-      case "ticker_box": return this.toast("ticker box: Phase 2 (one ticker in Phase 1)", "info");
+      case "ticker_box": return this.openTickerBox();
       case "arm_trigger": return this.toast("conditional entries: Phase 3", "info");
       case "tranche": return this.toast("tranches: Phase 2", "info");
     }
@@ -220,6 +227,10 @@ class App {
 
   onMessage(m: any) {
     if (m.type === "init") {
+      if (this.views.length && m.symbol !== this.symbol) {
+        for (const v of this.views) v.chart.remove();
+        this.views = [];
+      }
       this.symbol = m.symbol;
       if (!this.views.length) {
         const click = (p: { price?: number; bar?: Bar; ctrl: boolean; shift: boolean }) => this.onChartClick(p);
@@ -241,6 +252,7 @@ class App {
       for (const v of this.views) v.setVwap(m.bars.vwap);
       this.render(m.snapshot);
     } else if (m.type === "update") {
+      if (m.symbol !== this.symbol) return;
       this.views[0]?.updateBar(m.bar1m);
       this.views[1]?.updateBar(m.bar5s);
       const t = m.bar5s?.time;
@@ -255,6 +267,17 @@ class App {
       else if (m.cmd === "enter") this.toast(`entry sent: ${m.shares} shares ${m.warnings?.join(", ") ?? ""}`, "info");
       else if (m.cmd === "target_size") this.toast(`target size ${fmtSize(m.size)}`, "info");
     }
+  }
+
+  focus(sym: string) {
+    if (sym && sym !== this.symbol) this.send("focus", { symbol: sym });
+  }
+
+  openTickerBox() {
+    const box = document.getElementById("tickerbox") as HTMLInputElement;
+    box.classList.remove("hidden");
+    box.value = "";
+    box.focus();
   }
 
   draggableLines(): [string, number][] {
@@ -393,10 +416,11 @@ class App {
     const el = document.getElementById("movers")!;
     const pct = (x: number | null) => (x == null ? "—" : `${(x * 100).toFixed(0)}%`);
     el.innerHTML = `<table><tr><th>Ticker</th><th>Last</th><th>Up</th><th>Max</th><th>Halt band</th><th>Last signal</th></tr>${
-      rows.map((r) => `<tr class="${r.mover ? "" : "muted"}"><td>${r.symbol}${r.traded ? " ●" : ""}${r.tight_band ? ' <span class="tight" title="Closed above $3 yesterday: tight 10% halt band">10%</span>' : ""}</td>
+      rows.map((r) => `<tr class="mrow ${r.mover ? "" : "muted"} ${r.symbol === this.symbol ? "sel" : ""}" data-sym="${r.symbol}"><td>${r.symbol}${r.traded ? " ●" : ""}${r.tight_band ? ' <span class="tight" title="Closed above $3 yesterday: tight 10% halt band">10%</span>' : ""}</td>
         <td>${r.last?.toFixed(2) ?? "—"}</td><td>${pct(r.pct)}</td><td>${pct(r.max_pct)}</td>
         <td>${r.band ? `${r.band[0].toFixed(2)}–${r.band[1].toFixed(2)} (${r.band[2]})` : "none now"}</td>
         <td>${r.last_signal.replace(/_/g, " ")}</td></tr>`).join("")}</table>`;
+    el.querySelectorAll<HTMLElement>(".mrow").forEach((tr) => (tr.onclick = () => this.focus(tr.dataset.sym!)));
   }
 
   renderAlerts(alerts: any[]) {
@@ -455,19 +479,19 @@ class App {
 
 // On-screen keyboard: every hotkey drawn on its real key (US layout), coloured by kind.
 const KEYMAP: Record<string, [string, string]> = {
-  Esc: ["Clear level / cancel entry", "cancel"], F1: ["Panel 1", "nav"], F2: ["Panel 2", "nav"], F3: ["Panel 3", "nav"],
+  Esc: ["Clear / cancel", "cancel"], F1: ["Panel 1", "nav"], F2: ["Panel 2", "nav"], F3: ["Panel 3", "nav"],
   F4: ["Panel 4", "nav"], F5: ["Panel 5", "nav"], F6: ["Panel 6", "nav"], F12: ["This map", "nav"],
-  "`": ["Type ticker", "nav"], "1": ["Stop 1R · Ctrl: target 1R", "stop"], "2": ["Stop 2R · Ctrl: target 2R", "stop"],
-  "3": ["Stop 3R · Ctrl: target 3R", "stop"],
-  Q: ["HOD", "level"], W: ["PM high", "level"], E: ["1-min high", "level"], R: ["Sell ½ · Shift ¼ · A+R close", "exit"],
+  "`": ["Switch ticker", "nav"], "1": ["Stop 1R ^target", "stop"], "2": ["Stop 2R ^target", "stop"],
+  "3": ["Stop 3R ^target", "stop"],
+  Q: ["HOD", "level"], W: ["PM high", "level"], E: ["1-min high", "level"], R: ["Sell ½ ⇧¼ A+R all", "exit"],
   T: ["Arm trigger", "entry"],
-  A: ["Hold: modifier", "mod"], S: ["A+S short · Shift big", "entry"], D: ["(gap)", "none"], F: ["A+F long · Shift big", "entry"],
+  A: ["Hold = mod", "mod"], S: ["Short A+ ⇧big", "entry"], D: ["(gap)", "none"], F: ["Long A+ ⇧big", "entry"],
   G: ["Slide stop", "stop"],
-  Z: ["LOD", "level"], X: ["PM low · Ctrl: PANIC", "level"], C: ["1-min low", "level"], V: ["Target size", "stop"],
+  Z: ["LOD", "level"], X: ["PM low ^PANIC", "level"], C: ["1-min low", "level"], V: ["Target size", "stop"],
   B: ["Stop to BE", "stop"],
 };
 const ROWS: string[][] = [
-  ["Esc", "F1", "F2", "F3", "F4", "F5", "F6", "", "", "", "", "", "F12"],
+  ["Esc", "F12"],
   ["`", "1", "2", "3", "4", "5"],
   ["Tab", "Q", "W", "E", "R", "T"],
   ["Caps", "A", "S", "D", "F", "G"],
@@ -475,14 +499,15 @@ const ROWS: string[][] = [
   ["Ctrl"],
 ];
 function keyboardMap(): string {
-  const rows = ROWS.map((r, i) => `<div class="kbrow" style="margin-left:${[0, 0, 18, 26, 40, 0][i]}px">${r.map((k) => {
+  const rows = ROWS.map((r, i) => `<div class="kbrow" style="margin-left:${[0, 0, 10, 16, 24, 0][i]}px">${r.map((k) => {
     if (!k) return `<div class="key blank"></div>`;
     const [desc, kind] = KEYMAP[k] ?? ["", "none"];
     const wide = ["Tab", "Caps", "Shift", "Ctrl"].includes(k) ? " wide" : "";
+    if (wide) return `<div class="key mod${wide}"><b>${k}</b></div>`;
     return `<div class="key ${kind}${wide}"><b>${k}</b><span>${desc}</span></div>`;
   }).join("")}</div>`).join("");
-  return `<div class="kbhead"><b>Hotkeys</b> <span class="muted">F12 hides · click chart = risk level · drag the line to move it · Shift+click = target · Ctrl+click candle = its high/low</span></div>${rows}
-    <div class="legend"><span class="key entry"></span>entry <span class="key exit"></span>exit <span class="key stop"></span>stop/target <span class="key level"></span>level <span class="key cancel"></span>cancel</div>`;
+  return `<div class="kbhead"><b>Hotkeys</b> <span class="muted">F12 hides</span><div class="muted">Click chart = risk level, drag it to move · Shift+click = target · Ctrl+click candle = its high/low · click a mover or press \` to switch ticker</div></div>${rows}
+    <div class="legend">^ = Ctrl · ⇧ = Shift · A+ = hold A ·<span class="key entry"></span>entry <span class="key exit"></span>exit <span class="key stop"></span>stop/target <span class="key level"></span>level <span class="key cancel"></span>cancel</div>`;
 }
 
 function fmtSize(x: number) {
