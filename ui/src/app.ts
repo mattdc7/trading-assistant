@@ -52,6 +52,19 @@ class ChartView {
     });
     this.candles = this.chart.addSeries(CandlestickSeries, {
       upColor: "#26a69a", downColor: "#ef5350", borderVisible: false, wickUpColor: "#26a69a", wickDownColor: "#ef5350",
+      // keep session levels, the risk level and stops on screen (reversion tiers are left out: they'd squash the chart)
+      autoscaleInfoProvider: (original: () => any) => {
+        const res = original();
+        if (!res) return res;
+        let { minValue, maxValue } = res.priceRange;
+        for (const [name, ln] of this.lines) {
+          if (name.startsWith("rev")) continue;
+          const p = ln.options().price;
+          if (p < minValue) minValue = p;
+          if (p > maxValue) maxValue = p;
+        }
+        return { ...res, priceRange: { minValue, maxValue } };
+      },
     });
     this.vwapOld = this.chart.addSeries(LineSeries, { color: "rgba(245,197,66,0.35)", lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
     this.vwapNow = this.chart.addSeries(LineSeries, { color: VWAP_COLOR, lineWidth: 2, priceLineVisible: false, lastValueVisible: false, title: "VWAP" });
@@ -383,6 +396,7 @@ class App {
       ${this.sharesBox(s)}
       <div class="big">${f2(m.last)} <span class="muted">${f2(m.bid)} × ${f2(m.ask)}</span></div>
       <div>${s.halt ? `Halt band ${f2(s.halt.lower)} – ${f2(s.halt.upper)} (${s.halt.label})` : "No halt band this session"}${s.tight_band ? ' · <span class="tight">closed above $3: tight band</span>' : ""}</div>
+      <div class="muted">PM ${f2(m.pm_high)}/${f2(m.pm_low)} · HOD/LOD ${f2(m.hod)}/${f2(m.lod)} · AH ${f2(m.ah_high)}/${f2(m.ah_low)}</div>
       <div>Up on day ${pct(m.pct_up)} · down from high ${pct(m.pct_down_from_high)} · VWAP ${f2(m.vwap)}</div>
       <hr>
       ${p ? `
@@ -483,11 +497,11 @@ const KEYMAP: Record<string, [string, string]> = {
   F4: ["Panel 4", "nav"], F5: ["Panel 5", "nav"], F6: ["Panel 6", "nav"], F12: ["This map", "nav"],
   "`": ["Switch ticker", "nav"], "1": ["Stop 1R ^target", "stop"], "2": ["Stop 2R ^target", "stop"],
   "3": ["Stop 3R ^target", "stop"],
-  Q: ["HOD", "level"], W: ["PM high", "level"], E: ["1-min high", "level"], R: ["Sell ½ ⇧¼ A+R all", "exit"],
+  Q: ["Risk: HOD", "level"], W: ["Risk: PM high", "level"], E: ["Risk: 1-min high", "level"], R: ["Sell ½ ⇧¼ A+R all", "exit"],
   T: ["Arm trigger", "entry"],
   A: ["Hold = mod", "mod"], S: ["Short A+ ⇧big", "entry"], D: ["(gap)", "none"], F: ["Long A+ ⇧big", "entry"],
   G: ["Slide stop", "stop"],
-  Z: ["LOD", "level"], X: ["PM low ^PANIC", "level"], C: ["1-min low", "level"], V: ["Target size", "stop"],
+  Z: ["Risk: LOD", "level"], X: ["Risk: PM low ^PANIC", "level"], C: ["Risk: 1-min low", "level"], V: ["Target size", "stop"],
   B: ["Stop to BE", "stop"],
 };
 const ROWS: string[][] = [
