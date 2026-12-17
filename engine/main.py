@@ -78,14 +78,14 @@ def handle_command(engine: Engine, msg: dict) -> dict:
     c = msg.get("cmd")
     if c == "level":
         engine.set_level(sym, msg.get("price"))
-        return {"ok": True}
+        return {"ok": True, "info": f"risk level {msg.get('price')}"}
     if c == "level_key":
         m = engine._m(sym)
         k = msg["key"]
-        val = {"Q": m.hod or m.pm_high, "W": m.pm_high, "E": m.bars_1m.last_completed and m.bars_1m.last_completed.h,
-               "Z": m.lod or m.pm_low, "X": m.pm_low, "C": m.bars_1m.last_completed and m.bars_1m.last_completed.l}[k]
+        val = {"Q": m.hod or m.pm_high or m.ah_high, "W": m.pm_high, "E": m.bars_1m.last_completed and m.bars_1m.last_completed.h,
+               "Z": m.lod or m.pm_low or m.ah_low, "X": m.pm_low, "C": m.bars_1m.last_completed and m.bars_1m.last_completed.l}[k]
         if val is None:
-            return {"ok": False, "error": f"no level for {k} yet"}
+            return {"ok": False, "error": f"no {dict(Q='HOD', W='PM high', E='1-min high', Z='LOD', X='PM low', C='1-min low')[k]} yet this session"}
         if sym in engine.trades:
             tr = engine.trades[sym]
             top = k in "QWE"
@@ -94,7 +94,7 @@ def handle_command(engine: Engine, msg: dict) -> dict:
             err = engine.move_stop(sym, val)
             return {"ok": err is None, "error": err}
         engine.set_level(sym, val)
-        return {"ok": True}
+        return {"ok": True, "info": f"risk level {val}"}
     if c == "enter":
         r = engine.enter(sym, Side(msg["side"]), bool(msg.get("big")))
         if isinstance(r, Rejection):
