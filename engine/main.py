@@ -78,7 +78,7 @@ def handle_command(engine: Engine, msg: dict) -> dict:
     c = msg.get("cmd")
     if c == "level":
         engine.set_level(sym, msg.get("price"))
-        return {"ok": True, "info": f"risk level {msg.get('price')}"}
+        return {"ok": True, "info": "risk level cleared" if msg.get("price") is None else f"risk level {msg.get('price')}"}
     if c == "level_key":
         m = engine._m(sym)
         k = msg["key"]
@@ -116,6 +116,11 @@ def handle_command(engine: Engine, msg: dict) -> dict:
     if c == "escape":
         engine.escape(sym)
         return {"ok": True}
+    if c == "flip":
+        if msg.get("price") is None:
+            return {"ok": False, "error": "set the new risk level first"}
+        err = engine.flip(sym, msg["price"])
+        return {"ok": False, "error": err} if err else {"ok": True, "info": "flip: closing, then entering the other side"}
     if c == "panic":
         engine.panic(None if msg.get("all") else sym)
         return {"ok": True}

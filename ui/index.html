@@ -57,6 +57,15 @@
   #toasts { position: fixed; bottom: 50px; right: 12px; display: flex; flex-direction: column; gap: 6px; z-index: 11; }
   .toast { background: #161b22; border: 1px solid #30363d; border-radius: 6px; padding: 6px 10px; max-width: 420px; }
   .toast.warn { border-color: #e3b341; } .toast.critical { border-color: #ff7b72; }
+  .sharesbox.flip { border-color: #b388ff; }
+  .sharesbox.flip .n { color: #b388ff; }
+  .flipbtns { display: flex; gap: 6px; margin-top: 6px; }
+  .flipbtns button:disabled { opacity: .4; }
+  .flipbtn { background: #4a2f7a; border-color: #b388ff; }
+  .candletip { position: absolute; top: 6px; left: 8px; z-index: 5; pointer-events: none; background: rgba(16,20,24,.9);
+    border: 1px solid #2c3640; border-radius: 4px; padding: 4px 8px; font: 12px monospace; color: #c9d1d9; }
+  .candletip .inside { color: #ff5252; font-weight: bold; }
+  .candletip.hidden { display: none; }
 </style>
 </head>
 <body>

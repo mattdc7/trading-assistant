@@ -37,6 +37,8 @@ class ChartView {
   draggable: () => [string, number][] = () => [];
   onDragMove: (name: string, price: number) => void = () => {};
   onDragEnd: (name: string, price: number) => void = () => {};
+  describe: (bar: Bar) => string = () => "";
+  tip: HTMLDivElement;
 
   constructor(el: HTMLElement, public tf: "5s" | "1m", symbol: string, onClick: (p: { price?: number; bar?: Bar; ctrl: boolean; shift: boolean }) => void) {
     this.chart = createChart(el, {
@@ -60,6 +62,9 @@ class ChartView {
         for (const [name, ln] of this.lines) {
           if (name.startsWith("rev")) continue;
           const p = ln.options().price;
+          // a halt band far from price (e.g. 20% overnight) would flatten the candles: show it only when near
+          if (name.startsWith("luld") && Math.abs(p - res.priceRange.maxValue) > 0.15 * res.priceRange.maxValue
+              && Math.abs(p - res.priceRange.minValue) > 0.15 * res.priceRange.minValue) continue;
           if (p < minValue) minValue = p;
           if (p > maxValue) maxValue = p;
         }
@@ -112,6 +117,17 @@ class ChartView {
       this.chart.applyOptions({ handleScroll: true, handleScale: true });
       el.style.cursor = "";
       this.onDragEnd(d.name, d.price);
+    });
+    // Hover a candle: its high/low, and how far the stop sits beyond it.
+    this.tip = document.createElement("div");
+    this.tip.className = "candletip hidden";
+    el.style.position = "relative";
+    el.appendChild(this.tip);
+    this.chart.subscribeCrosshairMove((param) => {
+      const bar = param.time !== undefined && param.point ? (param.seriesData.get(this.candles) as Bar | undefined) : undefined;
+      if (!bar || bar.high === undefined) { this.tip.classList.add("hidden"); return; }
+      this.tip.innerHTML = this.describe(bar);
+      this.tip.classList.remove("hidden");
     });
     this.chart.subscribeClick((param) => {
       const ev = param.sourceEvent;
@@ -185,11 +201,17 @@ class App {
   keys = new KeyRouter(150);
   msgId = 0;
   updateAvailable = false;
+  flipMode = false;          // choosing the risk level for a flip
 
   constructor() {
     this.connect();
     window.addEventListener("keydown", (e) => {
       if ((e.target as HTMLElement)?.tagName === "INPUT") return;
+      if (this.flipMode && !e.repeat && (e.key === "Enter" || e.key === "Escape")) {
+        e.preventDefault();
+        if (e.key === "Enter") this.confirmFlip(); else this.cancelFlip();
+        return;
+      }
       const a = this.keys.keyDown(e);
       if (a || e.code.startsWith("F") || e.ctrlKey) e.preventDefault();
       if (a) this.act(a);
@@ -253,6 +275,7 @@ class App {
         ];
         for (const v of this.views) {
           v.draggable = () => this.draggableLines();
+          v.describe = (bar) => this.describeCandle(bar);
           v.onDragMove = (name, price) => { for (const o of this.views) if (o !== v) o.lines.get(name)?.applyOptions({ price }); };
           v.onDragEnd = (name, price) => {
             if (name === "level") this.send("level", { price });
@@ -296,6 +319,7 @@ class App {
   draggableLines(): [string, number][] {
     const s = this.snap;
     if (!s) return [];
+    if (this.flipMode && s.trader_level != null) return [["level", s.trader_level]];
     if (!s.position) {
       const lvl = s.trader_level ?? this.autoLevel();
       return lvl != null ? [["level", lvl]] : [];
@@ -312,7 +336,7 @@ class App {
 
   onChartClick(p: { price?: number; bar?: Bar; ctrl: boolean; shift: boolean }) {
     const last = this.snap?.market?.last;
-    if (!p.ctrl && !p.shift && p.price !== undefined && !this.snap?.position) {
+    if (!p.ctrl && !p.shift && p.price !== undefined && (this.flipMode || !this.snap?.position)) {
       // plain click before entry: risk level at the clicked price (drag it to adjust)
       this.send("level", { price: Math.round(p.price * 100) / 100 });
       return;
@@ -320,7 +344,7 @@ class App {
     if (p.ctrl && p.bar && last != null) {
       // that candle's high if above price, low if below (SPEC §8)
       const lvl = p.bar.high > last ? p.bar.high : p.bar.low;
-      if (this.snap?.position) this.send("stop", { price: lvl });
+      if (this.snap?.position && !this.flipMode) this.send("stop", { price: lvl });
       else this.send("level", { price: lvl });
     } else if (p.shift && p.price !== undefined && this.snap?.position) {
       this.send("target", { price: Math.round(p.price * 100) / 100 });
@@ -329,6 +353,7 @@ class App {
 
   render(s: Snapshot) {
     this.snap = s;
+    if (this.flipMode && !s.position && !s.flip_pending) this.flipMode = false;
     const m = s.market;
     for (const v of this.views) {
       v.line("hod", m.hod, "#e0e0e0", "HOD", LineStyle.Dashed);
@@ -353,7 +378,7 @@ class App {
           keep.add(name);
           v.line(name, o.stop ?? o.limit, o.role === "stop" ? "#ef5350" : "#ff9800", `${o.role} ${o.qty}${o.busy ? " …" : ""}`, LineStyle.Solid, 2);
         }
-        v.line("level", null, "", "");
+        v.line("level", this.flipMode || s.flip_pending ? s.trader_level : null, "#b388ff", "flip risk level", LineStyle.Solid, 2);
         v.clearLines("pre:", new Set());
       } else {
         v.line("avg", null, "", ""); v.line("target", null, "", "");
@@ -410,10 +435,74 @@ class App {
       <div>Sizing balance $${r.sizing_balance} · normal $${r.limits?.normal_risk} · big $${r.limits?.big_risk} · kill $${r.limits?.kill}</div>
       <div>Ticker loss $${r.ticker_loss} used / $${r.ticker_remaining} left</div>
       <div>Daily loss $${r.daily_loss} used / $${r.daily_remaining} left</div>`;
+    const go = document.getElementById("flipgo"), no = document.getElementById("flipno");
+    if (go) go.onclick = () => this.confirmFlip();
+    if (no) no.onclick = () => this.cancelFlip();
+  }
+
+  startFlip() {
+    const p = this.snap?.position;
+    if (!p) return this.toast("no position to flip", "warn");
+    if (this.snap?.flip_pending) return this.toast("flip already in progress", "warn");
+    this.flipMode = true;
+    this.send("level", { price: null });
+    const to = p.side === "long" ? "short" : "long";
+    this.toast(`Flip to ${to}: click the chart ${to === "short" ? "above" : "below"} price for the new risk level, then Enter`, "info");
+  }
+
+  confirmFlip() {
+    const lvl = this.snap?.trader_level;
+    if (lvl == null) return this.toast("flip: set the new risk level first (click the chart)", "warn");
+    this.flipMode = false;
+    this.send("flip", { price: lvl });
+  }
+
+  cancelFlip() {
+    this.flipMode = false;
+    this.send("level", { price: null });
+    this.toast("flip cancelled", "info");
+  }
+
+  /** Hover readout: candle H/L/O/C and the stop's distance beyond it. */
+  describeCandle(b: Bar): string {
+    const s = this.snap;
+    const f = (x: number) => x.toFixed(2);
+    let html = `<div><b>H ${f(b.high)}</b> · <b>L ${f(b.low)}</b> <span class="muted">O ${f(b.open)} C ${f(b.close)}</span></div>`;
+    if (!s) return html;
+    let side: string | null = null, stop: number | null = null, label = "stop", rps: number | null = null;
+    const pos = s.position, m = s.market;
+    if (pos && !this.flipMode) {
+      side = pos.side; stop = pos.stop; rps = pos.r;
+    } else {
+      const lvl = s.trader_level ?? this.autoLevel();
+      if (lvl != null) {
+        side = lvl < (m.ask ?? m.last) ? "long" : "short";
+        stop = lvl; label = this.flipMode ? "flip level" : "risk level";
+        const ref = side === "long" ? m.ask : m.bid;
+        if (ref != null) rps = Math.abs(ref - lvl);
+      }
+    }
+    if (side == null || stop == null) return html;
+    const edge = side === "long" ? b.low : b.high;
+    const dist = side === "long" ? edge - stop : stop - edge;      // > 0: stop is beyond the candle
+    const where = side === "long" ? (dist >= 0 ? "below the low" : "ABOVE the low") : (dist >= 0 ? "above the high" : "BELOW the high");
+    const r = rps ? ` = ${(Math.abs(dist) / rps).toFixed(2)} R` : "";
+    html += `<div class="${dist >= 0 ? "" : "inside"}">${label} ${f(stop)} is ${f(Math.abs(dist))} ${where}${r}</div>`;
+    return html;
   }
 
   sharesBox(s: Snapshot): string {
     const m = s.market, pv = s.previews || {};
+    if (s.flip_pending) return `<div class="sharesbox flip"><div class="lbl">Flip</div><div class="n">closing…</div><div class="why">the new entry is sent once the close fills</div></div>`;
+    if (this.flipMode && s.position) {
+      const to = s.position.side === "long" ? "short" : "long";
+      const x = s.trader_level != null ? pv[to] : null;
+      const btns = `<div class="flipbtns"><button id="flipgo"${x && !x.rejected ? "" : " disabled"}>Confirm flip (Enter)</button><button id="flipno">Cancel (Esc)</button></div>`;
+      if (!x) return `<div class="sharesbox flip"><div class="lbl">Flip to ${to}</div><div class="why">Click the chart ${to === "short" ? "above" : "below"} price to set the new risk level</div>${btns}</div>`;
+      if (x.rejected) return `<div class="sharesbox flip blocked"><div class="lbl">Flip to ${to}</div><div class="n">0</div><div class="why">${x.rejected}</div>${btns}</div>`;
+      return `<div class="sharesbox flip"><div class="lbl">Flip to ${to}: close ${s.position.held}, then</div><div class="n">${x.shares}</div>
+        <div class="why">stop ${x.level.toFixed(2)} · risk $${x.risk.toFixed(2)} · re-sized when sent${x.warnings.length ? " · " + x.warnings.join(", ") : ""}</div>${btns}</div>`;
+    }
     const side = s.position ? s.position.side
       : s.trader_level != null ? (s.trader_level < (m.ask ?? m.last) ? "long" : "short")
       : pv.short?.auto ? "short" : pv.long?.auto ? "long" : null;
@@ -472,11 +561,18 @@ class App {
       ["Esc", { kind: "escape" }], ["PANIC", { kind: "panic", all: false }],
     ];
     const el = document.getElementById("buttons")!;
+    const flip = document.createElement("button");
+    flip.textContent = "Flip";
+    flip.className = "flipbtn";
+    flip.title = "Close this position and enter the other side. Asks for the new risk level first.";
+    flip.onclick = () => { flip.blur(); this.startFlip(); };   // blur: Enter must confirm, not click Flip again
+    el.appendChild(flip);
     for (const [label, a] of btns) {
       const b = document.createElement("button");
       b.textContent = label;
       if (a.kind === "panic") b.className = "danger";
       b.onclick = () => {
+        b.blur();     // so Enter/Space later can't press this button again
         // on-screen entries still take two steps: click, then confirm (SPEC §1, risk-increasing = two keys)
         if (a.kind === "enter" && !confirm(`${label}: send entry?`)) return;
         this.act(a);

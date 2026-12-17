@@ -137,6 +137,7 @@ class Engine:
         self.listeners: list[Callable[[str | None], None]] = []
         self._queue: list = []
         self._open_risk_sent: dict[str, Decimal] = {}
+        self.pending_flip: dict[str, tuple] = {}     # symbol -> (new side, risk level, big)
         self.trade_hooks: list[Callable] = []       # (symbol, ts, price), e.g. the mover tracker
         self._depth = 0                     # >0 while handling an event or talking to the broker
         broker.set_listener(self.on_event)
@@ -346,6 +347,8 @@ class Engine:
                              "avg": str(tr.avg), "risk_level": str(tr.risk_level), "r": str(tr.r),
                              "realized": str(tr.realized), "reason": tr.exit_reason})
         self.alert("info", sym, f"trade closed: {tr.realized:+.2f}")
+        if sym in self.pending_flip:
+            self._finish_flip(sym)
 
     # ------------------------------------------------------------------ the driver
     def _drive(self, sym: str) -> None:
@@ -482,6 +485,17 @@ class Engine:
                 continue
             # A stop-limit that hasn't triggered yet is left alone: re-pricing it could restart the
             # double bid/ask trigger. Once triggered (or once it is a plain limit), chase the bid/ask.
+            if (o.role in (Role.EXIT, Role.FLATTEN) and o.spec.order_type is OrderType.STP_LMT
+                    and not o.triggered and o.spec.stop is not None):
+                # An exit made by moving the stop to "trigger now" (method A). If price has moved away
+                # (it was set from an older quote), its trigger is no longer reachable: move it to the
+                # current price again so the exit still executes now.
+                away = (q.bid > o.spec.stop) if tr.side is Side.LONG else (q.ask < o.spec.stop)
+                if away:
+                    trig = q.ask if tr.side is Side.LONG else q.bid
+                    px = q.bid if tr.side is Side.LONG else q.ask
+                    self._modify(o, _replace(o.spec, stop=trig, limit=px))
+                continue
             executing = o.triggered or (o.role is not Role.STOP and o.spec.order_type is OrderType.LMT)
             if not executing:
                 continue
@@ -610,6 +624,36 @@ class Engine:
         self._drive(sym)
         self._notify(sym)
 
+    def flip(self, sym: str, level, big: bool | None = None) -> str | None:
+        """Close the position, then enter the opposite side at `level` once the broker confirms it is flat.
+        Returns an error, or None when the flip has started. The new entry is sized and checked at the moment
+        it is sent, like any entry; if it is rejected the trader is alerted and stays flat."""
+        tr = self.trades.get(sym)
+        if tr is None or tr.held == 0:
+            return "no position to flip"
+        if tr.exit_all:
+            return "an exit is already in progress"
+        q = self.quote(sym)
+        if q is None:
+            return "no quote"
+        level = D(level)
+        new_side = Side.SHORT if tr.side is Side.LONG else Side.LONG
+        if new_side is Side.SHORT and not level > q.bid:
+            return "the new risk level must be above price to flip short"
+        if new_side is Side.LONG and not level < q.ask:
+            return "the new risk level must be below price to flip long"
+        self.pending_flip[sym] = (new_side, level, tr.big if big is None else big)
+        self.alert("info", sym, f"flip: closing {tr.side.value} {tr.held}, then {new_side.value} with risk level {level}")
+        self.full_exit(sym, reason="flip")
+        return None
+
+    def _finish_flip(self, sym: str) -> None:
+        side, level, big = self.pending_flip.pop(sym)
+        self._u(sym).trader_level = level
+        r = self.enter(sym, side, big)
+        if isinstance(r, Rejection):
+            self.alert("warn", sym, f"flip: closed, but the {side.value} entry was blocked: {r.reason}")
+
     def partial_exit(self, sym: str, fraction) -> str:
         """R = 1/2, Shift+R = 1/4 (SPEC §6.5). Returns what happened."""
         tr = self.trades.get(sym)
@@ -705,6 +749,8 @@ class Engine:
     def escape(self, sym: str) -> None:
         """Esc: clear risk level, cancel an unfilled entry, clear targets. Never touches stops or positions."""
         self._u(sym).trader_level = None
+        if self.pending_flip.pop(sym, None):
+            self.alert("info", sym, "flip cancelled: the close continues, no new entry")
         for o in self._l(sym).entry_orders():
             if not o.cancel_sent:
                 self._cancel(o)
@@ -718,6 +764,7 @@ class Engine:
         syms = [sym] if sym else sorted(set(self.trades) | {s for s, l in self.ledgers.items() if l.entry_orders()})
         for s in syms:
             self._u(s).trader_level = None
+            self.pending_flip.pop(s, None)
             self.full_exit(s, reason="panic")
             for o in self._l(s).entry_orders():
                 if not o.cancel_sent:
@@ -915,6 +962,7 @@ class Engine:
                "tight_band": bool(m.luld and m.luld.tight_band()),
                "trader_level": f(u.trader_level), "target_size": float(u.target_size),
                "guard_block": u.guard_block, "risk": st, "position": None,
+               "flip_pending": sym in self.pending_flip,
                "orders": [{"id": o.order_id, "role": o.role.value, "origin": o.origin, "qty": o.remaining,
                            "stop": f(o.spec.stop), "limit": f(o.spec.limit), "status": o.status.value,
                            "busy": o.busy} for o in led.orders.values() if o.live]}
@@ -930,12 +978,15 @@ class Engine:
                 "exit_all": tr.exit_all,
                 "r_lines": {f"{k}R": f(tr.avg + tr.side.sign * k * tr.r) for k in (1, 2, 3)} if tr.r else {},
             }
-        for side in ((Side.LONG, Side.SHORT) if not tr else (tr.side,)):
+        sides = (Side.LONG, Side.SHORT) if not tr else (tr.side,)
+        if tr and u.trader_level is not None:
+            sides = (Side.LONG, Side.SHORT)               # the other side previews a flip
+        for side in sides:
             if True:
                 p = self.preview(sym, side)
                 if isinstance(p, EntryPreview):
                     out.setdefault("previews", {})[side.value] = {
-                        "add": tr is not None, "level": f(p.risk_level), "cap": f(p.cap), "shares": p.shares,
+                        "add": tr is not None and tr.side is side, "level": f(p.risk_level), "cap": f(p.cap), "shares": p.shares,
                         "risk": f(p.risk_dollars), "auto": p.auto_level, "warnings": p.warnings,
                         "r_lines": {k: f(v) for k, v in p.r_lines.items()}}
                 else:
