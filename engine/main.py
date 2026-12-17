@@ -216,11 +216,14 @@ async def run_paper(cfg, symbol: str) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--demo", action="store_true", help="simulated broker with synthetic prices")
+    ap.add_argument("--paper", action="store_true", help="IBKR paper account via IB Gateway on port 4002")
     ap.add_argument("--symbol", default=None)
     ap.add_argument("--config")
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO)
     cfg = load_config(a.config)
+    if a.paper:
+        cfg["broker"]["mode"] = "ibkr_paper"
     if a.demo or cfg.broker.mode == "sim":
         asyncio.run(run_demo(cfg, a.symbol or cfg.demo.ticker))
     elif cfg.broker.mode == "ibkr_paper":

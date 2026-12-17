@@ -18,7 +18,15 @@ orders, protects the position, enforces the loss limits, and exits on command or
 - **Fail closed.** Risk Engine unreachable or its state unreadable → no new entries. Broker disconnected →
   no new entries until it reconnects and reconciles. Stops stay at the broker throughout.
 
-## Run it
+## Run it on Windows (double-click)
+
+- `start-demo.bat`: fake prices, no IBKR. Safe to try anything.
+- `start-paper.bat`: IBKR paper account. Start IB Gateway (IB API, Paper Trading) first.
+- `update.bat`: get the latest version from GitHub.
+
+Close the app by closing its window and the black console windows.
+
+## Run it (command line)
 
 ```bash
 pip install -r requirements.txt
