@@ -48,3 +48,12 @@ test("Ctrl+X panics one ticker, Ctrl+Shift+X all; X alone is a level key", () =>
   assert.deepEqual(r.keyDown(k("Digit2", { ctrlKey: true })), { kind: "target", r: 2 });
   assert.deepEqual(r.keyDown(k("Digit2")), { kind: "stop", which: "2R" });
 });
+
+test("Shift+E / Shift+C set the current 1-min candle level, Shift+V toggles auto exit", () => {
+  const k = new KeyRouter(0);
+  const ev = (code: string, shiftKey = false) => ({ code, repeat: false, shiftKey, ctrlKey: false, altKey: false });
+  assert.deepEqual(k.keyDown(ev("KeyE", true)), { kind: "level_key", key: "EN" });
+  assert.deepEqual(k.keyDown(ev("KeyC", true)), { kind: "level_key", key: "CN" });
+  assert.deepEqual(k.keyDown(ev("KeyV", true)), { kind: "auto_exit" });
+  assert.deepEqual(k.keyDown(ev("KeyE")), { kind: "level_key", key: "E" });
+});

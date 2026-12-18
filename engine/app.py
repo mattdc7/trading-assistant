@@ -79,6 +79,7 @@ class Trade:
 class TickerUI:
     limit_since: float | None = None
     limit_side: str | None = None
+    limit_alerted: float = -1e9
     trader_level: Decimal | None = None
     target_size: Decimal = Decimal(1)
     guard_block: str | None = None
@@ -1026,6 +1027,9 @@ class Engine:
             u.limit_side = None
         elif u.limit_side != side:
             u.limit_side, u.limit_since = side, self.now()
+            if self.now() - u.limit_alerted < 60:            # the bid can touch the band many times: alert once a minute
+                return
+            u.limit_alerted = self.now()
             self.alert("warn", sym, f"LIMIT {side.upper()} at the {'upper' if side == 'up' else 'lower'} halt band: "
                                     f"a 5-minute pause follows if it holds {self.cfg.halts.get('limit_state_pause_s', 15)} s")
 

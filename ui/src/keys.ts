@@ -8,7 +8,8 @@ export type Action =
   | { kind: "enter"; side: "long" | "short"; big: boolean }
   | { kind: "exit_full" }
   | { kind: "exit_partial"; fraction: number }
-  | { kind: "level_key"; key: "Q" | "W" | "E" | "Z" | "X" | "C" }
+  | { kind: "level_key"; key: "Q" | "W" | "E" | "Z" | "X" | "C" | "EN" | "CN" }   // EN/CN: current 1-min candle
+  | { kind: "auto_exit" }
   | { kind: "stop"; which: "BE" | "1R" | "2R" | "3R" | "slide" }
   | { kind: "target"; r: 1 | 2 | 3 }
   | { kind: "target_size" }
@@ -85,6 +86,9 @@ export class KeyRouter {
     // tranches (Phase 2 in the engine)
     if (sh && (code === "KeyB" || R_OF[code])) return { kind: "tranche", fraction: 0.5, at: code === "KeyB" ? "BE" : R_OF[code] };
     if (al && (code === "KeyB" || R_OF[code])) return { kind: "tranche", fraction: 0.25, at: code === "KeyB" ? "BE" : R_OF[code] };
+    if (sh && code === "KeyE") return { kind: "level_key", key: "EN" };
+    if (sh && code === "KeyC") return { kind: "level_key", key: "CN" };
+    if (sh && code === "KeyV") return { kind: "auto_exit" };
     if (code === "KeyB") return { kind: "stop", which: "BE" };
     if (R_OF[code]) return { kind: "stop", which: R_OF[code] };
     if (code === "KeyG") return { kind: "stop", which: "slide" };
@@ -99,6 +103,7 @@ export const HOTKEY_HELP: [string, string][] = [
   ["F1–F6", "Focus ticker panel"], ["`", "Type a ticker"],
   ["Q / W / E", "HOD / PM high / last 1-min high (risk level, or short stop)"],
   ["Z / X / C", "LOD / PM low / last 1-min low (risk level, or long stop)"],
+  ["Shift+E / Shift+C", "Current 1-min candle high / low (plus the spread)"], ["Shift+V", "Auto exit off/on for this trade"],
   ["Ctrl+click candle", "Risk level at that candle's high/low"],
   ["Shift+S / A+S", "Big short / normal short"], ["Shift+F / A+F", "Big long / normal long"],
   ["B", "Stop to break-even"], ["1 / 2 / 3", "Stop to 1R / 2R / 3R"], ["G", "Slide stop one step"],

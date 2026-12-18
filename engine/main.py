@@ -55,7 +55,7 @@ async def demo_feed(broker, symbol: str, start: Decimal, seed: int, quotes: bool
             await asyncio.sleep(0.25)
             continue
         if rnd.random() < 0.01:
-            drift = rnd.choice([-1, 1]) * rnd.uniform(0.0005, 0.002)
+            drift = rnd.choice([-1, 1]) * rnd.uniform(0.0002, 0.0008)
         drift *= 0.995
         px = max(0.5, px * (1 + drift + rnd.gauss(0, 0.0012)))
         p = Decimal(f"{px:.2f}")

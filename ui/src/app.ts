@@ -6,7 +6,8 @@ import {
 import { Action, KeyRouter } from "./keys";
 
 const WS_URL = "ws://127.0.0.1:8766";
-const REV_COLORS = ["#7fb3ff", "#5ea0ff", "#a58bff", "#d27dff", "#ff7dc8", "#ff8a7a"]; // none match VWAP
+// 10% .. 60% pullback lines: each a clearly different hue (none match VWAP, stops, targets or R lines)
+const REV_COLORS = ["#90caf9", "#1e88e5", "#e040fb", "#00e5a0", "#ff6d00", "#bcaaa4"];
 const VWAP_COLOR = "#f5c542";
 
 type Bar = { time: number; open: number; high: number; low: number; close: number };
@@ -39,6 +40,15 @@ class ChartView {
   onDragEnd: (name: string, price: number) => void = () => {};
   describe: (bar: Bar) => string = () => "";
   tip: HTMLDivElement;
+  // drawing tools (right-click): horizontal line, trend line, measure
+  tool: "hline" | "trend" | "measure" | null = null;
+  anchor: { time: number; price: number } | null = null;
+  measureEnd: { time: number; price: number } | null = null;
+  measureBox: HTMLDivElement;
+  menu: HTMLDivElement;
+  drawings: { kind: "hline" | "trend"; line?: IPriceLine; series?: ISeriesApi<"Line"> }[] = [];
+  onTool: (msg: string) => void = () => {};
+  toolAt = 0;
 
   constructor(el: HTMLElement, public tf: "5s" | "1m", symbol: string, onClick: (p: { price?: number; bar?: Bar; ctrl: boolean; shift: boolean }) => void) {
     this.chart = createChart(el, {
@@ -72,7 +82,7 @@ class ChartView {
       },
     });
     this.vwapOld = this.chart.addSeries(LineSeries, { color: "rgba(245,197,66,0.35)", lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
-    this.vwapNow = this.chart.addSeries(LineSeries, { color: VWAP_COLOR, lineWidth: 2, priceLineVisible: false, lastValueVisible: false, title: "VWAP" });
+    this.vwapNow = this.chart.addSeries(LineSeries, { color: VWAP_COLOR, lineWidth: 2, priceLineVisible: false, lastValueVisible: true, title: "VWAP" });
     // Dragging a line: the pre-entry risk level (any direction) or a stop after entry (engine: tighten-only, or looser while still at/past break-even).
     el.addEventListener("mousedown", (e) => {
       if (e.button !== 0 || e.ctrlKey || e.shiftKey) return;
@@ -129,14 +139,126 @@ class ChartView {
       this.tip.innerHTML = this.describe(bar);
       this.tip.classList.remove("hidden");
     });
+    // ---- drawing tools
+    this.measureBox = document.createElement("div");
+    this.measureBox.className = "measure hidden";
+    el.appendChild(this.measureBox);
+    this.menu = document.createElement("div");
+    this.menu.className = "ctxmenu hidden";
+    this.menu.innerHTML = `<button data-t="hline">Horizontal line</button><button data-t="trend">Trend line</button>
+      <button data-t="measure">Measure (peak to trough)</button><button data-t="clear">Delete drawings</button>`;
+    el.appendChild(this.menu);
+    el.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      const r = el.getBoundingClientRect();
+      this.menu.style.left = `${Math.min(e.clientX - r.left, r.width - 190)}px`;
+      this.menu.style.top = `${Math.min(e.clientY - r.top, r.height - 130)}px`;
+      this.menu.classList.remove("hidden");
+    });
+    this.menu.addEventListener("mousedown", (e) => e.stopPropagation());
+    this.menu.querySelectorAll<HTMLButtonElement>("button").forEach((b) => (b.onclick = (e) => {
+      e.stopPropagation();
+      this.menu.classList.add("hidden");
+      const t = b.dataset.t!;
+      if (t === "clear") return this.clearDrawings();
+      this.setTool(t as any);
+    }));
+    window.addEventListener("mousedown", (e) => { if (!this.menu.contains(e.target as Node)) this.menu.classList.add("hidden"); });
+    // Drawing clicks use the page's own click events: the chart library merges two quick clicks into a double-click.
+    el.addEventListener("click", (e) => {
+      if (!this.tool || this.menu.contains(e.target as Node)) return;
+      const r = el.getBoundingClientRect();
+      this.toolAt = Date.now();
+      this.toolClick(e.clientX - r.left, e.clientY - r.top);
+      e.stopPropagation();
+    }, true);
+    this.chart.timeScale().subscribeVisibleLogicalRangeChange(() => this.drawMeasure());
+    this.chart.subscribeCrosshairMove((param) => {
+      if (this.tool === "measure" && this.anchor && param.point && !this.measureEnd) {
+        const price = this.candles.coordinateToPrice(param.point.y);
+        const time = this.chart.timeScale().coordinateToTime(param.point.x);
+        if (price !== null && time !== null) this.drawMeasure({ time: time as number, price: price as number });
+      }
+    });
     this.chart.subscribeClick((param) => {
       const ev = param.sourceEvent;
       if (!ev || !param.point) return;
       if (Date.now() - this.justDragged < 300) return;      // the click that ends a drag
+      if (this.tool || Date.now() - this.toolAt < 400) return;   // drawing clicks are handled below
       const price = this.candles.coordinateToPrice(param.point.y) ?? undefined;
       const bar = param.time !== undefined ? (param.seriesData.get(this.candles) as Bar | undefined) : undefined;
       onClick({ price: price === null ? undefined : (price as number), bar, ctrl: ev.ctrlKey, shift: ev.shiftKey });
     });
+  }
+
+  setTool(t: "hline" | "trend" | "measure" | null) {
+    this.tool = t;
+    this.anchor = null;
+    if (t === "measure" || t === null) { this.measureEnd = null; this.measureBox.classList.add("hidden"); }
+    this.onTool(t === "hline" ? "Click the chart to place a horizontal line (Esc cancels)"
+      : t === "trend" ? "Click the start, then the end of the trend line (Esc cancels)"
+      : t === "measure" ? "Click a peak, then a trough (or the other way) to measure (Esc cancels)" : "");
+  }
+
+  toolClick(x: number, y: number) {
+    const price = this.candles.coordinateToPrice(y) as number | null;
+    const time = this.chart.timeScale().coordinateToTime(x) as number | null;
+    if (price === null) return;
+    const p = Math.round(price * 100) / 100;
+    if (this.tool === "hline") {
+      const line = this.candles.createPriceLine({ price: p, color: "#e6edf3", lineWidth: 1, lineStyle: LineStyle.Solid, axisLabelVisible: true, title: "line" });
+      this.drawings.push({ kind: "hline", line });
+      this.tool = null;
+      return;
+    }
+    if (time === null) return this.onTool("Click on the candles, not past the last bar");
+    if (!this.anchor) {
+      this.anchor = { time, price: p };
+      if (this.tool === "measure") this.measureEnd = null;
+      return;
+    }
+    if (this.tool === "trend") {
+      if (time === this.anchor.time) return;
+      const pts = [this.anchor, { time, price: p }].sort((a, b) => a.time - b.time);
+      const series = this.chart.addSeries(LineSeries, { color: "#e6edf3", lineWidth: 1, priceLineVisible: false,
+        lastValueVisible: false, crosshairMarkerVisible: false, autoscaleInfoProvider: () => null });
+      series.setData(pts.map((q) => ({ time: q.time as UTCTimestamp, value: q.price })));
+      this.drawings.push({ kind: "trend", series });
+      this.tool = null; this.anchor = null;
+      return;
+    }
+    if (this.tool === "measure") {
+      this.measureEnd = { time, price: p };
+      this.drawMeasure();
+      this.tool = null;                                   // the box stays until the next measure or Esc
+    }
+  }
+
+  drawMeasure(live?: { time: number; price: number }) {
+    const a = this.anchor, b = live ?? this.measureEnd;
+    if (!a || !b) return;
+    const ts = this.chart.timeScale();
+    const x1 = ts.timeToCoordinate(a.time as UTCTimestamp), x2 = ts.timeToCoordinate(b.time as UTCTimestamp);
+    const y1 = this.candles.priceToCoordinate(a.price), y2 = this.candles.priceToCoordinate(b.price);
+    if (x1 === null || x2 === null || y1 === null || y2 === null) { this.measureBox.classList.add("hidden"); return; }
+    const d = b.price - a.price, pct = (d / a.price) * 100;
+    const secs = Math.abs(b.time - a.time);
+    const dur = secs >= 3600 ? `${Math.floor(secs / 3600)}h ${Math.round((secs % 3600) / 60)}m` : secs >= 60 ? `${Math.round(secs / 60)} min` : `${secs}s`;
+    const bars = Math.round(secs / (this.tf === "5s" ? 5 : 60));
+    const m = this.measureBox;
+    m.className = `measure ${d >= 0 ? "up" : "down"}`;
+    m.style.left = `${Math.min(x1, x2)}px`; m.style.top = `${Math.min(y1, y2)}px`;
+    m.style.width = `${Math.max(2, Math.abs(x2 - x1))}px`; m.style.height = `${Math.max(2, Math.abs(y2 - y1))}px`;
+    m.innerHTML = `<span>${d >= 0 ? "+" : ""}${d.toFixed(2)} (${pct >= 0 ? "+" : ""}${pct.toFixed(1)}%) · ${bars} bars · ${dur}</span>`;
+  }
+
+  clearDrawings() {
+    for (const d of this.drawings) {
+      if (d.line) this.candles.removePriceLine(d.line);
+      if (d.series) this.chart.removeSeries(d.series);
+    }
+    this.drawings = [];
+    this.setTool(null);
   }
 
   setBars(bars: Bar[]) {
@@ -202,11 +324,17 @@ class App {
   msgId = 0;
   updateAvailable = false;
   flipMode = false;          // choosing the risk level for a flip
+  showPnl = false;           // today's P&L is hidden until clicked
 
   constructor() {
     this.connect();
     window.addEventListener("keydown", (e) => {
       if ((e.target as HTMLElement)?.tagName === "INPUT") return;
+      if (e.key === "Escape" && this.views.some((v) => v.tool || v.measureEnd)) {
+        for (const v of this.views) v.setTool(null);
+        e.preventDefault();
+        return;
+      }
       if (this.flipMode && !e.repeat && (e.key === "Enter" || e.key === "Escape")) {
         e.preventDefault();
         if (e.key === "Enter") this.confirmFlip(); else this.cancelFlip();
@@ -220,6 +348,9 @@ class App {
     window.addEventListener("blur", () => this.keys.keyUp({ code: "KeyA" }));
     this.buildHelp();
     this.buildButtons();
+    document.getElementById("hud")!.addEventListener("click", (e) => {
+      if ((e.target as HTMLElement).closest("#daypnl")) { this.showPnl = !this.showPnl; if (this.snap) this.renderHud(this.snap); }
+    });
     const box = document.getElementById("tickerbox") as HTMLInputElement;
     box.addEventListener("keydown", (e) => {
       e.stopPropagation();
@@ -247,6 +378,7 @@ class App {
       case "exit_full": return this.send("exit_full");
       case "exit_partial": return this.send("exit_partial", { fraction: a.fraction });
       case "level_key": return this.send("level_key", { key: a.key });
+      case "auto_exit": return this.send("auto_exit");
       case "stop": return this.send("stop", { which: a.which });
       case "target": return this.send("target", { r: a.r });
       case "target_size": return this.send("target_size");
@@ -276,6 +408,7 @@ class App {
         for (const v of this.views) {
           v.draggable = () => this.draggableLines();
           v.describe = (bar) => this.describeCandle(bar);
+          v.onTool = (msg) => { if (msg) this.toast(msg, "info"); };
           v.onDragMove = (name, price) => { for (const o of this.views) if (o !== v) o.lines.get(name)?.applyOptions({ price }); };
           v.onDragEnd = (name, price) => {
             if (name === "level") this.send("level", { price });
@@ -344,8 +477,8 @@ class App {
     if (p.ctrl && p.bar && last != null) {
       // that candle's high if above price, low if below (SPEC §8)
       const lvl = p.bar.high > last ? p.bar.high : p.bar.low;
-      if (this.snap?.position && !this.flipMode) this.send("stop", { price: lvl });
-      else this.send("level", { price: lvl });
+      if (this.snap?.position && !this.flipMode) this.send("stop", { price: lvl, cushion: true });
+      else this.send("level", { price: lvl, cushion: true });
     } else if (p.shift && p.price !== undefined && this.snap?.position) {
       this.send("target", { price: Math.round(p.price * 100) / 100 });
     }
@@ -402,39 +535,32 @@ class App {
   renderHud(s: Snapshot) {
     const m = s.market, r = s.risk, p = s.position;
     const f2 = (x: number | null | undefined) => (x == null ? "—" : x.toFixed(2));
-    const pct = (x: number | null | undefined) => (x == null ? "—" : `${(x * 100).toFixed(1)}%`);
-    const lockBanner = !s.ready ? "Not reconciled with broker: entries blocked"
+    const d2 = (x: any) => (x == null ? "—" : Number(x).toFixed(2));
+    const lockBanner = s.halted ? `${m.symbol} TRADING HALTED: ${s.halted}`
+      : !s.ready ? "Not reconciled with broker: entries blocked"
       : r.daily_locked ? "DAILY LOCKOUT: live trading locked for the day"
       : r.ticker_locked ? `${m.symbol} locked for the day` : s.guard_block ? `Position guard: ${s.guard_block}` : "";
     this.banner(lockBanner, lockBanner ? "critical" : "");
     document.getElementById("update")!.classList.toggle("hidden", !this.updateAvailable);
-    const pv = s.previews;
-    const pvRow = (side: string) => {
-      const x = pv?.[side];
-      if (!x) return "";
-      return x.rejected ? `<div class="muted">${side}: ${x.rejected}</div>`
-        : `<div>${side}: <b>${x.shares}</b> sh, stop ${f2(x.level)}${x.auto ? " (auto)" : ""}, cap ${f2(x.cap)}, risk $${f2(x.risk)}${x.warnings.length ? " · " + x.warnings.join(", ") : ""}</div>`;
-    };
+    const dayNet = r.day_net == null ? null : Number(r.day_net);
+    const pnl = this.showPnl
+      ? `<span id="daypnl" class="daypnl ${dayNet != null && dayNet < 0 ? "down" : "up"}" title="Click to hide">Day ${dayNet == null ? "—" : `${dayNet >= 0 ? "+" : "−"}$${Math.abs(dayNet).toFixed(2)}`}${r.virtual_balance ? ` · acct $${Number(r.virtual_balance).toFixed(2)}` : ""}</span>`
+      : `<span id="daypnl" class="daypnl hiddenval" title="Click to show today's P&L">Day P&L ••••</span>`;
+    const spread = m.bid != null && m.ask != null ? m.ask - m.bid : null;
+    const ls = s.limit_state;
     document.getElementById("hud")!.innerHTML = `
-      <h2>${m.symbol} <span class="muted">${m.session ?? ""}</span>
-        <span class="pctup ${m.pct_up == null ? "" : m.pct_up >= 0 ? "up" : "down"}" title="vs previous close">${m.pct_up == null ? "prev close unknown" : `${m.pct_up >= 0 ? "+" : ""}${(m.pct_up * 100).toFixed(1)}%`}</span></h2>
+      <div class="hudtop"><b class="sym">${m.symbol}</b><span class="muted">${m.session ?? ""}</span>
+        <span class="pctup ${m.pct_up == null ? "" : m.pct_up >= 0 ? "up" : "down"}" title="vs previous close">${m.pct_up == null ? "prev close ?" : `${m.pct_up >= 0 ? "+" : ""}${(m.pct_up * 100).toFixed(1)}%`}</span>${pnl}</div>
+      ${s.halted ? `<div class="haltnow">HALTED: ${s.halted}</div>` : ls ? `<div class="haltnow">LIMIT ${ls.side.toUpperCase()} ${ls.secs}s: a 5-minute pause follows at 15s</div>` : ""}
       ${this.sharesBox(s)}
-      <div class="big">${f2(m.last)} <span class="muted">${f2(m.bid)} × ${f2(m.ask)}</span></div>
-      <div>${s.halt ? `Halt band ${f2(s.halt.lower)} – ${f2(s.halt.upper)} (${s.halt.label})` : "No halt band this session"}${s.tight_band ? ' · <span class="tight">closed above $3: tight band</span>' : ""}</div>
-      <div class="muted">PM ${f2(m.pm_high)}/${f2(m.pm_low)} · HOD/LOD ${f2(m.hod)}/${f2(m.lod)} · AH ${f2(m.ah_high)}/${f2(m.ah_low)}</div>
-      <div>Up on day ${pct(m.pct_up)} · down from high ${pct(m.pct_down_from_high)} · VWAP ${f2(m.vwap)}</div>
-      <hr>
-      ${p ? `
-        <div class="pos ${p.side}">${p.side.toUpperCase()} ${p.held} @ ${f2(p.avg)}</div>
-        <div>Stop ${f2(p.stop)} · risk level ${f2(p.risk_level)} · R/share ${f2(p.r)}</div>
-        <div>Open R ${p.open_r == null ? "—" : p.open_r.toFixed(2)} · unrealized $${f2(p.unrealized)} · realized $${f2(p.realized)}</div>
-        <div>Target ${f2(p.target)} (${fmtSize(p.target_size)})${p.exit_all ? " · <b>EXITING</b>" : ""}</div>
-        <div class="muted">${s.orders.map((o: any) => `${o.origin} ${o.qty} @ ${f2(o.stop ?? o.limit)} [${o.status}${o.busy ? ", pending" : ""}]`).join("<br>")}</div>`
-      : `<div>Risk level ${f2(s.trader_level)} · target size ${fmtSize(s.target_size)}</div>`}
-      <hr>
-      <div>Sizing balance $${r.sizing_balance} · normal $${r.limits?.normal_risk} · big $${r.limits?.big_risk} · kill $${r.limits?.kill}</div>
-      <div>Ticker loss $${r.ticker_loss} used / $${r.ticker_remaining} left</div>
-      <div>Daily loss $${r.daily_loss} used / $${r.daily_remaining} left</div>`;
+      <div class="quote"><span>Last <b>${f2(m.last)}</b></span><span>Bid <b>${f2(m.bid)}</b></span><span>Ask <b>${f2(m.ask)}</b></span><span>Spread <b>${f2(spread)}</b></span></div>
+      <div class="row">${s.halt ? `Halt band <b class="band">${f2(s.halt.lower)} – ${f2(s.halt.upper)}</b> (${s.halt.label})` : "No halt band this session"}${s.tight_band ? ' <span class="tight">closed &gt; $3: tight band</span>' : ""}</div>
+      <div class="row muted">PM ${f2(m.pm_high)}/${f2(m.pm_low)} · HOD/LOD ${f2(m.hod)}/${f2(m.lod)} · AH ${f2(m.ah_high)}/${f2(m.ah_low)} · VWAP ${f2(m.vwap)}</div>
+      ${p ? `<div class="row">Stop <b>${f2(p.stop)}</b> · R/sh ${f2(p.r)} · open R ${p.open_r == null ? "—" : p.open_r.toFixed(2)} · unreal $${f2(p.unrealized)} · real $${f2(p.realized)}</div>
+        <div class="row">${p.no_auto_target ? '<b class="warn">Auto exit OFF</b> (Shift+V turns it on)' : `Target ${f2(p.target)} (${fmtSize(p.target_size)})`}${p.exit_all ? " · <b>EXITING</b>" : ""} · costs $${f2(p.costs)}</div>`
+      : `<div class="row">Risk level ${f2(s.trader_level)} · target size ${fmtSize(s.target_size)}</div>`}
+      <div class="row muted">Risk $${d2(r.limits?.normal_risk)}/$${d2(r.limits?.big_risk)} big · kill $${d2(r.limits?.kill)} · loss: ticker ${d2(r.ticker_loss)}/${d2(r.limits?.ticker_max_loss)} · day ${d2(r.daily_loss)}/${d2(r.limits?.daily_max_loss)}</div>`;
+    this.renderTrades(s.trades || []);
     const go = document.getElementById("flipgo"), no = document.getElementById("flipno");
     if (go) go.onclick = () => this.confirmFlip();
     if (no) no.onclick = () => this.cancelFlip();
@@ -511,8 +637,7 @@ class App {
     if (s.position) {
       const pos = s.position;
       const add = !x ? "" : x.rejected ? `can add 0 · ${x.rejected}` : `can add ${x.shares} at stop ${x.level.toFixed(2)}`;
-      return `<div class="sharesbox ${side}"><div class="lbl">In trade (${side})</div><div class="n">${pos.held} sh</div>
-        <div class="why">avg ${pos.avg.toFixed(2)} · stop ${pos.stop == null ? "—" : pos.stop.toFixed(2)}${pos.exit_all ? " · <b>EXITING</b>" : ""}</div>
+      return `<div class="sharesbox ${side}"><div class="lbl">In trade (${side}) · bought ${pos.entry_filled ?? pos.held}</div><div class="n">${pos.held} sh <small>@ ${pos.avg.toFixed(2)}</small></div>
         <div class="why muted">${add}</div></div>`;
     }
     if (!x) return "";
@@ -528,11 +653,20 @@ class App {
     const el = document.getElementById("movers")!;
     const pct = (x: number | null) => (x == null ? "—" : `${(x * 100).toFixed(0)}%`);
     el.innerHTML = `<table><tr><th>Ticker</th><th>Last</th><th>Up</th><th>Max</th><th>Halt band</th><th>Last signal</th></tr>${
-      rows.map((r) => `<tr class="mrow ${r.mover ? "" : "muted"} ${r.symbol === this.symbol ? "sel" : ""}" data-sym="${r.symbol}"><td>${r.symbol}${r.traded ? " ●" : ""}${r.tight_band ? ' <span class="tight" title="Closed above $3 yesterday: tight 10% halt band">10%</span>' : ""}</td>
+      rows.slice(0, 6).map((r) => `<tr class="mrow ${r.mover ? "" : "muted"} ${r.symbol === this.symbol ? "sel" : ""}" data-sym="${r.symbol}"><td>${r.symbol}${r.traded ? " ●" : ""}${r.tight_band ? ' <span class="tight" title="Closed above $3 yesterday: tight 10% halt band">10%</span>' : ""}</td>
         <td>${r.last?.toFixed(2) ?? "—"}</td><td>${pct(r.pct)}</td><td>${pct(r.max_pct)}</td>
         <td>${r.band ? `${r.band[0].toFixed(2)}–${r.band[1].toFixed(2)} (${r.band[2]})` : "none now"}</td>
         <td>${r.last_signal.replace(/_/g, " ")}</td></tr>`).join("")}</table>`;
     el.querySelectorAll<HTMLElement>(".mrow").forEach((tr) => (tr.onclick = () => this.focus(tr.dataset.sym!)));
+  }
+
+  renderTrades(trades: any[]) {
+    const el = document.getElementById("trades")!;
+    const n = (x: any) => (x == null ? "—" : Number(x).toFixed(2));
+    el.innerHTML = trades.length ? trades.slice().reverse().map((t) => {
+      const net = Number(t.net ?? t.realized);
+      return `<div class="trade"><b>${t.symbol}</b> ${t.side} ${t.shares} · in ${n(t.avg)} → out ${n(t.exit_avg)} · <span class="${net >= 0 ? "up" : "down"}">${net >= 0 ? "+" : ""}${net.toFixed(2)}</span> <span class="muted">(costs ${n(t.costs)})</span></div>`;
+    }).join("") : `<div class="muted">No closed trades yet</div>`;
   }
 
   renderAlerts(alerts: any[]) {
@@ -601,33 +735,32 @@ class App {
 // On-screen keyboard: every hotkey drawn on its real key (US layout), coloured by kind.
 // Each action on a key is also a button: clicking it does what the hotkey does (no confirmation).
 type KeyDef = { kind: string; acts: [string, string, Action][] };   // [button label, hotkey hint, action]
-const lvl = (k: "Q" | "W" | "E" | "Z" | "X" | "C"): Action => ({ kind: "level_key", key: k });
+const lvl = (k: "Q" | "W" | "E" | "Z" | "X" | "C" | "EN" | "CN"): Action => ({ kind: "level_key", key: k });
 const KEYS: Record<string, KeyDef> = {
-  Esc: { kind: "cancel", acts: [["Cancel / clear", "Esc", { kind: "escape" }]] },
-  F12: { kind: "nav", acts: [["Hide keys", "F12", { kind: "help" }]] },
+  Esc: { kind: "cancel", acts: [["Cancel", "Esc", { kind: "escape" }]] },
+  F12: { kind: "nav", acts: [["Hide", "F12", { kind: "help" }]] },
   "`": { kind: "nav", acts: [["Ticker", "`", { kind: "ticker_box" }]] },
-  "1": { kind: "stop", acts: [["Stop 1R", "1", { kind: "stop", which: "1R" }], ["Target 1R", "Ctrl+1", { kind: "target", r: 1 }]] },
-  "2": { kind: "stop", acts: [["Stop 2R", "2", { kind: "stop", which: "2R" }], ["Target 2R", "Ctrl+2", { kind: "target", r: 2 }]] },
-  "3": { kind: "stop", acts: [["Stop 3R", "3", { kind: "stop", which: "3R" }], ["Target 3R", "Ctrl+3", { kind: "target", r: 3 }]] },
-  Q: { kind: "level", acts: [["Risk: HOD", "Q", lvl("Q")]] },
-  W: { kind: "level", acts: [["Risk: PM high", "W", lvl("W")]] },
-  E: { kind: "level", acts: [["Risk: 1m high", "E", lvl("E")]] },
-  R: { kind: "exit", acts: [["Sell ½", "R", { kind: "exit_partial", fraction: 0.5 }], ["Sell ¼", "Shift+R", { kind: "exit_partial", fraction: 0.25 }], ["Close all", "A+R", { kind: "exit_full" }]] },
+  "1": { kind: "stop", acts: [["Stop 1R", "1", { kind: "stop", which: "1R" }], ["Tgt 1R", "^1", { kind: "target", r: 1 }]] },
+  "2": { kind: "stop", acts: [["Stop 2R", "2", { kind: "stop", which: "2R" }], ["Tgt 2R", "^2", { kind: "target", r: 2 }]] },
+  "3": { kind: "stop", acts: [["Stop 3R", "3", { kind: "stop", which: "3R" }], ["Tgt 3R", "^3", { kind: "target", r: 3 }]] },
+  Q: { kind: "level", acts: [["Risk HOD", "Q", lvl("Q")]] },
+  W: { kind: "level", acts: [["Risk PMH", "W", lvl("W")]] },
+  E: { kind: "level", acts: [["Risk 1m H", "E", lvl("E")], ["Risk now H", "⇧E", lvl("EN")]] },
+  R: { kind: "exit", acts: [["Sell ½", "R", { kind: "exit_partial", fraction: 0.5 }], ["Sell ¼", "⇧R", { kind: "exit_partial", fraction: 0.25 }], ["Close", "A+R", { kind: "exit_full" }]] },
   T: { kind: "none", acts: [] },
   A: { kind: "mod", acts: [] },
-  S: { kind: "entry", acts: [["Short", "A+S", { kind: "enter", side: "short", big: false }], ["Big short", "Shift+S", { kind: "enter", side: "short", big: true }]] },
+  S: { kind: "entry", acts: [["Short", "A+S", { kind: "enter", side: "short", big: false }], ["Big short", "⇧S", { kind: "enter", side: "short", big: true }]] },
   D: { kind: "none", acts: [] },
-  F: { kind: "entry", acts: [["Long", "A+F", { kind: "enter", side: "long", big: false }], ["Big long", "Shift+F", { kind: "enter", side: "long", big: true }]] },
+  F: { kind: "entry", acts: [["Long", "A+F", { kind: "enter", side: "long", big: false }], ["Big long", "⇧F", { kind: "enter", side: "long", big: true }]] },
   G: { kind: "stop", acts: [["Slide stop", "G", { kind: "stop", which: "slide" }]] },
-  Z: { kind: "level", acts: [["Risk: LOD", "Z", lvl("Z")]] },
-  X: { kind: "level", acts: [["Risk: PM low", "X", lvl("X")], ["PANIC", "Ctrl+X", { kind: "panic", all: false }]] },
-  C: { kind: "level", acts: [["Risk: 1m low", "C", lvl("C")]] },
-  V: { kind: "stop", acts: [["Target size", "V", { kind: "target_size" }]] },
-  B: { kind: "stop", acts: [["Stop to BE", "B", { kind: "stop", which: "BE" }]] },
+  Z: { kind: "level", acts: [["Risk LOD", "Z", lvl("Z")]] },
+  X: { kind: "level", acts: [["Risk PML", "X", lvl("X")], ["PANIC", "^X", { kind: "panic", all: false }]] },
+  C: { kind: "level", acts: [["Risk 1m L", "C", lvl("C")], ["Risk now L", "⇧C", lvl("CN")]] },
+  V: { kind: "stop", acts: [["Tgt size", "V", { kind: "target_size" }], ["No 5R exit", "⇧V", { kind: "auto_exit" }]] },
+  B: { kind: "stop", acts: [["Stop BE", "B", { kind: "stop", which: "BE" }]] },
 };
 const ROWS: string[][] = [
-  ["Esc", "F12"],
-  ["`", "1", "2", "3"],
+  ["Esc", "F12", "`", "1", "2", "3"],
   ["Tab", "Q", "W", "E", "R", "T"],
   ["Caps", "A", "S", "D", "F", "G"],
   ["Shift", "Z", "X", "C", "V", "B"],
@@ -635,22 +768,22 @@ const ROWS: string[][] = [
 const KEY_ACTIONS: Action[] = [];
 function keyboardMap(): string {
   KEY_ACTIONS.length = 0;
-  const rows = ROWS.map((r, i) => `<div class="kbrow" style="margin-left:${[0, 0, 8, 14, 20][i]}px">${r.map((k) => {
+  const rows = ROWS.map((r, i) => `<div class="kbrow" style="margin-left:${[0, 6, 12, 18][i]}px">${r.map((k) => {
     if (["Tab", "Caps", "Shift"].includes(k)) return `<div class="key mod wide"><b>${k}</b></div>`;
     const d = KEYS[k] ?? { kind: "none", acts: [] };
     const btns = d.acts.map(([label, hint, a]) => {
       KEY_ACTIONS.push(a);
       const danger = a.kind === "panic" ? " danger" : "";
-      return `<button class="kbtn${danger}" data-ka="${KEY_ACTIONS.length - 1}" title="${label} (${hint})">${label}<i>${hint}</i></button>`;
+      return `<button class="kbtn${danger}" data-ka="${KEY_ACTIONS.length - 1}" title="${label} (${hint})">${label}${/[⇧^]|A\+/.test(hint) && !["EN", "CN"].includes((a as any).key) && a.kind !== "auto_exit" ? `<i>${hint.replace(/[A-Z0-9]$/, "")}</i>` : ""}</button>`;
     }).join("");
-    const note = k === "A" ? `<span>hold with S / F / R</span>` : "";
+    const note = k === "A" ? `<span>hold + S/F/R</span>` : "";
     return `<div class="key ${d.kind}"><b>${k}</b>${btns}${note}</div>`;
   }).join("")}</div>`).join("");
-  return `<div class="kbhead"><b>Hotkeys</b> <span class="muted">click a button or press the key · F12 hides</span><div class="muted">Click chart = risk level, drag it to move · Shift+click = target · Ctrl+click candle = its high/low · click a mover or press \` to switch ticker</div></div>${rows}`;
+  return `<div class="kbhead"><b>Hotkeys</b> <span class="muted">click or press · ⇧ Shift · ^ Ctrl · A+ hold A · right-click chart to draw/measure</span></div>${rows}`;
 }
 
 function fmtSize(x: number) {
   return x >= 1 ? "100%" : x === 0.5 ? "1/2" : x === 0.25 ? "1/4" : String(x);
 }
 
-new App();
+(window as any).taApp = new App();

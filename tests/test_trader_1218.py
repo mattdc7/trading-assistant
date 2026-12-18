@@ -153,6 +153,15 @@ def test_demo_feed_respects_bands_and_pauses(make_engine, monkeypatch):
         if steps["n"] > 2000:                                       # ~8 minutes of demo time
             raise asyncio.CancelledError
     monkeypatch.setattr(main_mod.asyncio, "sleep", fake_sleep)
+
+    class UpOnly:                                                   # a buyer that keeps pushing into the band
+        def __init__(self, seed): pass
+        def random(self): return 0.5
+        def gauss(self, mu, sd): return 0.01
+        def choice(self, xs): return xs[0]
+        def uniform(self, a, b): return 0.0
+        def randint(self, a, b): return a
+    monkeypatch.setattr(main_mod.random, "Random", UpOnly)
     seen = []
     orig = b.set_halted
 

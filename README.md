@@ -94,6 +94,28 @@ Not yet done:
 - The on-screen keyboard keys are buttons, and no on-screen button asks for confirmation (a single click
   sends an entry). Keyboard entries still need two keys.
 - The side panel shows the shares held in the trade, updating as partial exits fill.
+
+## Trader changes (2026-12-18)
+
+- **$2,000 virtual account on Paper.** The $250k paper balance is never used for sizing. A virtual balance
+  (config `account`) starts at $2,000 and moves with every closed trade and every commission/fee; limits,
+  the sizing-balance steps and buying power (1x, no borrowing) all use it. It is kept in the risk state.
+- **Costs.** Commissions (IBKR's reports in Paper; IBKR Pro Fixed-style in the demo) are charged to the trade
+  and the balance. The trade log shows entry, average exit, costs and net. Loss counters still count closed
+  trade results only (SPEC §3).
+- **Halts (LULD Plan).** Reference price stands at least 30 s; the day's first reference is the opening print.
+  Limit state (bid at the upper band / offer at the lower band) is shown; 15 s of it means a 5-minute pause.
+  Paper trusts IBKR's halt status: entries are blocked and exits are not chased during a halt. The demo
+  keeps prices inside the bands and pauses 5 minutes after 15 s at a band. Overnight bands only cap prices.
+- **Stop cushion.** Q/W/E/Z/X/C, Shift+E/C, Ctrl+click and the auto level put the stop beyond the level by the
+  spread, at least 2 cents. A level you click or drag stays exactly where you put it, and it now overrides
+  the auto level (SPEC §5.1a no longer pulls a wider level back to HOD/LOD).
+- **New keys.** Shift+E / Shift+C: risk at the current (forming) 1-minute candle's high / low. Shift+V: turn
+  the 5R auto exit off (or back on) for the current trade.
+- **Screen.** Right column fits a 1080p screen without scrolling (keys at the bottom), Bid/Ask/Spread are
+  labeled, day P&L is hidden until clicked, VWAP shows its price, the 10-60% pullback lines each have their
+  own colour, the candle readout is top-right, and right-click on a chart draws horizontal/trend lines or
+  measures a move (price, %, bars, time).
 - The launchers download and install any new version from GitHub when the app starts. A banner shows when a
   newer version appears while the app is open; it never restarts itself mid-session.
 
