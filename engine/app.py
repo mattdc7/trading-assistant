@@ -600,7 +600,7 @@ class Engine:
             add_to = (tr.stop_price, tr.held, tr.avg)
             big = tr.big                                 # an add uses that trade's risk amount
         return plan_entry(cfg=self.cfg, symbol=sym, side=side, big=big, quote=m.quote, add_to=add_to,
-                          trader_level=u.trader_level, ref_high=m.reference_high, ref_low=m.reference_low,
+                          trader_level=u.trader_level, ref_high=m.auto_high, ref_low=m.auto_low,
                           risk=self.risk, today=self.today(), buying_power=bp,
                           entry_pending=bool(self._l(sym).entry_orders()), guard_blocked=u.guard_block,
                           shortable_shares=self.broker.shortable_shares(sym) if side is Side.SHORT else None,

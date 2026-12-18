@@ -116,6 +116,25 @@ Not yet done:
   labeled, day P&L is hidden until clicked, VWAP shows its price, the 10-60% pullback lines each have their
   own colour, the candle readout is top-right, and right-click on a chart draws horizontal/trend lines or
   measures a move (price, %, bars, time).
+
+## Trader changes (2026-12-18, second list)
+
+- **Level 2 and time & sales** in a narrow column between the charts and the info column. Paper uses IBKR
+  SMART depth for the focused ticker (needs depth subscriptions, e.g. NASDAQ TotalView-OpenView plus its EDS
+  add-on for API use; IBKR allows 3 depth requests at a time on a small account). Hidden orders never show.
+  Time & sales comes from the tick-by-tick trade feed (green at the ask, red at the bid). The demo
+  simulates both.
+- **Chart tabs** (5 sec, 1 min, 15 min, Daily) on each chart. 15 min is built from the 1-min bars; daily
+  history comes from IBKR (1 year, regular hours) plus today's bar from the intraday bars.
+- **Drawings** are shared by every chart of the ticker: trend lines (drag the line to move it, drag an end
+  to change length/angle), horizontal lines (drag up/down), right-click a line to delete it. The measure
+  box resizes from its bottom-left and top-right corners; its stats sit on top of the box.
+- **Crosshair** follows the mouse on every chart at once.
+- **Target line** can be dragged after entry.
+- **Shortcuts on every button.** New: Ctrl+F starts a flip, Ctrl+5 target 5R, Ctrl+G acknowledges a
+  guard alert.
+- **Auto risk level fixes:** at a fresh high/low it is never closer than the minimum stop distance (it was
+  being rejected), and after 4 pm it uses the after-hours high/low.
 - The launchers download and install any new version from GitHub when the app starts. A banner shows when a
   newer version appears while the app is open; it never restarts itself mid-session.
 

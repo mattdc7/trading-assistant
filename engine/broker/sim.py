@@ -196,6 +196,22 @@ class SimBroker(BrokerAdapter):
                 self._check_trigger(so, q)
                 self._match(so)
 
+    def subscribe_depth(self, symbol: str) -> None:
+        self.depth_on = getattr(self, "depth_on", set())
+        self.depth_on.add(symbol)
+
+    def depth(self, symbol: str):
+        """Demo Level 2: a made-up book around the quote (sizes change as the quote moves)."""
+        q = self.quotes.get(symbol)
+        if q is None or symbol not in getattr(self, "depth_on", set()):
+            return None
+        import random as _r
+        rnd = _r.Random(hash((symbol, str(q.bid), str(q.ask), int(self.now) // 2)))
+        venues = ["NSDQ", "ARCA", "EDGX", "BATS", "MEMX", "IEX", "NYSE", "BYX"]
+        bids = [(q.bid - D("0.01") * i, rnd.randint(1, 40) * 100, rnd.choice(venues)) for i in range(10)]
+        asks = [(q.ask + D("0.01") * i, rnd.randint(1, 40) * 100, rnd.choice(venues)) for i in range(10)]
+        return bids, asks
+
     def set_halted(self, symbol: str, halted: bool, reason: str = "") -> None:
         if halted == (symbol in self.halted):
             return

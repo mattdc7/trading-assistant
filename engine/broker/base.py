@@ -109,5 +109,19 @@ class BrokerAdapter(ABC):
     @abstractmethod
     def shortable_shares(self, symbol: str) -> int | None: ...
 
+    # Level 2 (optional): [(price, size, source)] best first on each side, or None when not available.
+    def subscribe_depth(self, symbol: str) -> None:
+        return None
+
+    def unsubscribe_depth(self, symbol: str) -> None:
+        return None
+
+    def depth(self, symbol: str):
+        return None
+
+    async def daily_history(self, symbol: str) -> list[dict]:
+        """Daily bars before today: [{time, open, high, low, close, volume}] (time = ET midnight, epoch s)."""
+        return []
+
     def overnight_eligible(self, symbol: str) -> bool:      # SPEC §5.4a
         return False

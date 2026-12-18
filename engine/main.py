@@ -85,6 +85,30 @@ async def demo_feed(broker, symbol: str, start: Decimal, seed: int, quotes: bool
         await asyncio.sleep(0.25)
 
 
+def demo_daily(start: Decimal, seed: int, days: int = 120) -> list[dict]:
+    """Made-up daily history for the demo chart: a quiet small cap that closed at 70% of the start price."""
+    import datetime as _dt
+    from .sessions import ET
+    rnd = random.Random(seed + 2)
+    today = _dt.datetime.now(ET).date()
+    px = float(start) * 0.7 * 1.6
+    out = []
+    d = today - _dt.timedelta(days=days * 7 // 5 + 3)
+    while d < today:
+        if d.weekday() < 5:
+            o = px
+            px = max(0.3, px * (1 + rnd.gauss(-0.004, 0.035)))
+            hi, lo = max(o, px) * (1 + abs(rnd.gauss(0, 0.02))), min(o, px) * (1 - abs(rnd.gauss(0, 0.02)))
+            out.append({"time": int(_dt.datetime(d.year, d.month, d.day, tzinfo=ET).timestamp()),
+                        "open": round(o, 2), "high": round(hi, 2), "low": round(lo, 2), "close": round(px, 2),
+                        "volume": rnd.randint(2, 40) * 10000})
+        d += _dt.timedelta(days=1)
+    if out:
+        out[-1]["close"] = round(float(start) * 0.7, 2)          # yesterday's close = the demo's prior close
+        out[-1]["low"] = min(out[-1]["low"], out[-1]["close"]); out[-1]["high"] = max(out[-1]["high"], out[-1]["close"])
+    return out
+
+
 def seed_history(broker, symbol: str, start: Decimal, seed: int, minutes: int = 90) -> None:
     rnd = random.Random(seed + 1)
     now = time.time()
@@ -111,7 +135,48 @@ def bars_payload(engine: Engine, sym: str) -> dict:
             pts[t - t % 5] = v
         vw.append([{"time": t, "value": float(v)} for t, v in sorted(pts.items()) if v is not None])
     out["vwap"] = vw
+    out["15m"] = aggregate(out["1m"], 900)
+    out["1d"] = list(m.daily) + aggregate_days(out["1m"], engine)
     return out
+
+
+def aggregate(bars: list[dict], seconds: int) -> list[dict]:
+    out: list[dict] = []
+    for b in bars:
+        t = b["time"] - b["time"] % seconds
+        if out and out[-1]["time"] == t:
+            o = out[-1]
+            o["high"] = max(o["high"], b["high"]); o["low"] = min(o["low"], b["low"])
+            o["close"] = b["close"]; o["volume"] = o.get("volume", 0) + b.get("volume", 0)
+        else:
+            out.append({**b, "time": t})
+    return out
+
+
+def aggregate_days(bars: list[dict], engine) -> list[dict]:
+    """Today's daily bar(s) from the intraday 1-min bars (time = ET midnight)."""
+    out: list[dict] = []
+    for b in bars:
+        d = engine.clock.to_et(b["time"]).date()
+        from .sessions import ET
+        import datetime as _dt
+        t = int(_dt.datetime(d.year, d.month, d.day, tzinfo=ET).timestamp())
+        if out and out[-1]["time"] == t:
+            o = out[-1]
+            o["high"] = max(o["high"], b["high"]); o["low"] = min(o["low"], b["low"]); o["close"] = b["close"]
+        elif not out or t > out[-1]["time"]:
+            out.append({**b, "time": t})
+    return out
+
+
+def book_payload(engine, s: str) -> dict:
+    m = engine._m(s)
+    dp = engine.broker.depth(s)
+    book = None
+    if dp is not None:
+        bids, asks = dp
+        book = {"bids": [[float(p), z, v] for p, z, v in bids[:10]], "asks": [[float(p), z, v] for p, z, v in asks[:10]]}
+    return {"book": book, "tape": list(m.tape)[-40:]}
 
 
 def handle_command(engine: Engine, msg: dict) -> dict:
@@ -201,6 +266,7 @@ async def ui_server(engine: Engine, symbols: list[str], movers=None, on_focus=No
 
     async def handler(ws):
         clients[ws] = symbols[0]
+        engine.broker.subscribe_depth(symbols[0])
         try:
             await send_init(ws, symbols[0])
             async for raw in ws:
@@ -212,6 +278,7 @@ async def ui_server(engine: Engine, symbols: list[str], movers=None, on_focus=No
                     else:
                         if on_focus is not None:
                             on_focus(s)
+                        engine.broker.subscribe_depth(s)
                         clients[ws] = s
                         await send_init(ws, s)
                         res = {"ok": True, "info": f"showing {s}"}
@@ -242,6 +309,7 @@ async def ui_server(engine: Engine, symbols: list[str], movers=None, on_focus=No
                                            "bar1m": m.bars_1m.current.to_json() if m.bars_1m.current else None,
                                            "vwap": float(m.vwap) if m.vwap is not None else None,
                                            "movers": mv, "update_available": UPDATE["available"],
+                                           **book_payload(engine, s),
                                            "alerts": alerts}, default=str)
                 try:
                     await ws.send(cache[s])
@@ -318,6 +386,7 @@ async def run_demo(cfg, symbol: str) -> None:
         broker.overnight_ok.add(s_)
     tracker.poll()
     last = seed_history(broker, symbol, start, int(cfg.demo.seed))
+    engine._m(symbol).daily = demo_daily(start, int(cfg.demo.seed))
     engine.start_day()
     engine.reconcile()
     engine.alert("info", None, "DEMO MODE: simulated broker and synthetic prices. No orders reach IBKR.")
@@ -350,6 +419,10 @@ async def run_paper(cfg, symbol: str) -> None:
     engine = Engine(cfg, broker, risk, EngineStore("data/engine.sqlite"))
     skew = await broker.clock_skew_s()
     broker.subscribe(symbol)
+    try:
+        engine._m(symbol).daily = await broker.daily_history(symbol)
+    except Exception:  # noqa: BLE001
+        log.exception("daily history failed")
     engine.start_day()
     engine.reconcile()
     if skew > float(cfg.ops.max_clock_skew_s):
@@ -374,12 +447,20 @@ async def run_paper(cfg, symbol: str) -> None:
 
     focused: set = {symbol}
 
+    async def load_daily(s: str) -> None:
+        try:
+            engine._m(s).daily = await broker.daily_history(s)
+        except Exception:  # noqa: BLE001 - the daily tab stays empty; trading is unaffected
+            log.exception("daily history failed for %s", s)
+
     def on_focus(s: str) -> None:
         if s not in focused:
             focused.add(s)
             broker.subscribe(s)                          # quotes + tick-by-tick for a ticker you open
             if engine._m(s).prev_close is None:
                 tracker.add_watch(s)
+        if not engine._m(s).daily:
+            asyncio.get_event_loop().create_task(load_daily(s))
 
     await asyncio.gather(ui_server(engine, [symbol], tracker, on_focus), guard_loop(engine, float(cfg.guard.interval_s)),
                          scan_loop(), update_watch())

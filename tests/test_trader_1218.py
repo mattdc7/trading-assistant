@@ -176,3 +176,48 @@ def test_demo_feed_respects_bands_and_pauses(make_engine, monkeypatch):
     assert seen and seen[0][0] is True                             # pinned at 5.50 for 15 s -> pause
     assert seen[1][0] is False and abs(seen[1][1] - seen[0][1] - 300) < 1   # reopened 5 minutes later
     assert all(a.text for a in e.alerts if "HALTED" in a.text)
+
+
+# ---- 2026-12-18 (2): auto level at a fresh high, after-hours reference, tape, Level 2, chart payloads
+def test_auto_level_at_a_fresh_high_is_still_usable(make_engine):
+    e, b, *_ = make_engine()
+    b.shortable["ABC"] = 100_000
+    b.print_trade("ABC", "5.00", 100, ts=et_ts(10, 0))
+    q(b, "ABC", "5.00", "5.01")
+    p = e.preview("ABC", Side.SHORT)
+    assert isinstance(p, EntryPreview) and p.auto_level and p.risk_level >= Dec("5.03")
+
+
+def test_auto_level_uses_after_hours_extremes(make_engine):
+    c = Clock(et_ts(17, 0))
+    e, b, *_ = make_engine(clock=c)
+    b.print_trade("ABC", "3.60", 100, ts=et_ts(10, 0))
+    b.print_trade("ABC", "3.20", 100, ts=et_ts(11, 0))       # regular LOD 3.20
+    b.print_trade("ABC", "1.50", 100, ts=et_ts(16, 30))      # after hours low 1.50
+    b.print_trade("ABC", "1.55", 100, ts=et_ts(16, 40))
+    q(b, "ABC", "1.54", "1.55")
+    p = e.preview("ABC", Side.LONG)
+    assert isinstance(p, EntryPreview) and p.auto_level and p.risk_level == Dec("1.48")
+
+
+def test_tape_marks_buys_and_sells(make_engine):
+    e, b, *_ = make_engine()
+    q(b, "ABC", "3.00", "3.02")
+    b.print_trade("ABC", "3.02", 300, ts=et_ts(10, 0, 1))
+    b.print_trade("ABC", "3.00", 200, ts=et_ts(10, 0, 2))
+    assert [t[3] for t in e._m("ABC").tape][-2:] == ["buy", "sell"]
+
+
+def test_book_and_chart_payloads(make_engine):
+    from engine.main import bars_payload, book_payload
+    e, b, *_ = make_engine()
+    for i in range(40):
+        b.print_trade("ABC", str(3 + i / 100), 100, ts=et_ts(10, 0) + i * 60)
+    q(b, "ABC", "3.38", "3.40")
+    assert book_payload(e, "ABC")["book"] is None             # no Level 2 until it is subscribed
+    b.subscribe_depth("ABC")
+    bk = book_payload(e, "ABC")
+    assert bk["book"]["bids"][0][0] == 3.38 and bk["book"]["asks"][0][0] == 3.40 and len(bk["tape"]) == 40
+    bp = bars_payload(e, "ABC")
+    assert len(bp["15m"]) == 3 and bp["15m"][0]["high"] == 3.14
+    assert len(bp["1d"]) == 1 and bp["1d"][0]["low"] == 3.0

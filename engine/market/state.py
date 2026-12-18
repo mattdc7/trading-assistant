@@ -1,6 +1,8 @@
 """Per-ticker market state: session highs/lows, reference high/low, VWAP, bars (SPEC §2, §7)."""
 from __future__ import annotations
 
+from collections import deque
+
 import datetime as dt
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -88,6 +90,8 @@ class TickerState:
         self.bars_5s = BarBuilder(5)
         self.bars_1m = BarBuilder(60)
         self.session: Session | None = None
+        self.tape: deque = deque(maxlen=80)          # time & sales: (ts, price, size, side) newest last
+        self.daily: list[dict] = []                  # daily bars before today (history from the broker)
 
     # ---- inputs -------------------------------------------------------
     def on_quote(self, q: Quote) -> None:
@@ -101,6 +105,9 @@ class TickerState:
         if sess is Session.PRE and self.day != et.date():
             self._new_day(et.date())
         self.last = price
+        q = self.quote
+        side = "" if q is None else ("buy" if price >= q.ask else "sell" if price <= q.bid else "mid")
+        self.tape.append((ts, float(price), int(size), side))
         if sess is Session.PRE:
             self.pm_high = price if self.pm_high is None else max(self.pm_high, price)
             self.pm_low = price if self.pm_low is None else min(self.pm_low, price)
@@ -147,6 +154,19 @@ class TickerState:
         if self.session is Session.PRE:
             return self.pm_high
         return self.hod if self.hod is not None else self.pm_high
+
+    @property
+    def auto_high(self) -> Decimal | None:
+        """High the auto risk level uses: after 16:00, the after-hours high once there is one."""
+        if self.session in (Session.AFTER, Session.OVERNIGHT) and self.ah_high is not None:
+            return self.ah_high
+        return self.reference_high
+
+    @property
+    def auto_low(self) -> Decimal | None:
+        if self.session in (Session.AFTER, Session.OVERNIGHT) and self.ah_low is not None:
+            return self.ah_low
+        return self.reference_low
 
     @property
     def reference_low(self) -> Decimal | None:

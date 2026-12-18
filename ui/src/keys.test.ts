@@ -57,3 +57,11 @@ test("Shift+E / Shift+C set the current 1-min candle level, Shift+V toggles auto
   assert.deepEqual(k.keyDown(ev("KeyV", true)), { kind: "auto_exit" });
   assert.deepEqual(k.keyDown(ev("KeyE")), { kind: "level_key", key: "E" });
 });
+
+test("Ctrl+F flip, Ctrl+5 target 5R, Ctrl+G guard ack", () => {
+  const k = new KeyRouter(0);
+  const ev = (code: string) => ({ code, repeat: false, shiftKey: false, ctrlKey: true, altKey: false });
+  assert.deepEqual(k.keyDown(ev("KeyF")), { kind: "flip" });
+  assert.deepEqual(k.keyDown(ev("Digit5")), { kind: "target", r: 5 });
+  assert.deepEqual(k.keyDown(ev("KeyG")), { kind: "guard_ack" });
+});

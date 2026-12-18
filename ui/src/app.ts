@@ -26,6 +26,19 @@ function etOffset(t: number): number {
 const ct = (t: number) => (t + etOffset(t)) as UTCTimestamp;
 
 // ---------------------------------------------------------------- chart panel
+type TF = "5s" | "1m" | "15m" | "1d";
+const TF_SEC: Record<TF, number> = { "5s": 5, "1m": 60, "15m": 900, "1d": 86400 };
+const TF_LABEL: Record<TF, string> = { "5s": "5 sec", "1m": "1 min", "15m": "15 min", "1d": "Daily" };
+/** A drawing shared by every chart of the ticker. Times are chart (ET) seconds. */
+type Drawing = { id: number; kind: "hline"; price: number } | { id: number; kind: "trend"; t1: number; p1: number; t2: number; p2: number };
+type Measure = { t1: number; p1: number; t2: number; p2: number };
+type DragState =
+  | { kind: "line"; name: string; price: number }
+  | { kind: "hline"; id: number }
+  | { kind: "trend-end"; id: number; end: 1 | 2 }
+  | { kind: "trend-move"; id: number; x0: number; y0: number; orig: { x1: number; y1: number; x2: number; y2: number } }
+  | { kind: "measure-corner"; corner: "bl" | "tr" };
+
 class ChartView {
   chart: IChartApi;
   candles: ISeriesApi<"Candlestick">;
@@ -33,46 +46,54 @@ class ChartView {
   vwapOld: ISeriesApi<"Line">;
   lines = new Map<string, IPriceLine>();
   data: Bar[] = [];
-  drag: { name: string; price: number } | null = null;
+  drag: DragState | null = null;
   justDragged = 0;
   draggable: () => [string, number][] = () => [];
   onDragMove: (name: string, price: number) => void = () => {};
   onDragEnd: (name: string, price: number) => void = () => {};
   describe: (bar: Bar) => string = () => "";
   tip: HTMLDivElement;
-  // drawing tools (right-click): horizontal line, trend line, measure
+  // drawings (owned by the App, shared by all timeframes) and this chart's measure box
+  getDrawings: () => Drawing[] = () => [];
+  onDrawingsChanged: () => void = () => {};
+  addDrawing: (d: Drawing) => void = () => {};
+  removeDrawing: (id: number) => void = () => {};
+  onCrosshair: (time: number | null, price: number | null) => void = () => {};
+  drawn = new Map<number, { line?: IPriceLine; series?: ISeriesApi<"Line"> }>();
   tool: "hline" | "trend" | "measure" | null = null;
   anchor: { time: number; price: number } | null = null;
-  measureEnd: { time: number; price: number } | null = null;
+  measure: Measure | null = null;
   measureBox: HTMLDivElement;
   menu: HTMLDivElement;
-  drawings: { kind: "hline" | "trend"; line?: IPriceLine; series?: ISeriesApi<"Line"> }[] = [];
+  menuTarget: number | null = null;
   onTool: (msg: string) => void = () => {};
   toolAt = 0;
+  syncing = false;
+  sec: number;
 
-  constructor(el: HTMLElement, public tf: "5s" | "1m", symbol: string, onClick: (p: { price?: number; bar?: Bar; ctrl: boolean; shift: boolean }) => void) {
+  constructor(public el: HTMLElement, public tf: TF, symbol: string, onClick: (p: { price?: number; bar?: Bar; ctrl: boolean; shift: boolean }) => void) {
+    this.sec = TF_SEC[tf];
     this.chart = createChart(el, {
       autoSize: true,
       layout: { background: { type: ColorType.Solid, color: "#101418" }, textColor: "#c9d1d9", attributionLogo: true },
       grid: { vertLines: { color: "#1b2229" }, horzLines: { color: "#1b2229" } },
       crosshair: { mode: CrosshairMode.Normal },
-      timeScale: { timeVisible: true, secondsVisible: tf === "5s", rightOffset: 8 },
+      timeScale: { timeVisible: tf !== "1d", secondsVisible: tf === "5s", rightOffset: 8 },
     });
     createTextWatermark(this.chart.panes()[0], {
       horzAlign: "center", vertAlign: "center",
-      lines: [{ text: symbol, color: "rgba(140,150,160,0.07)", fontSize: 72 }, { text: tf, color: "rgba(140,150,160,0.12)", fontSize: 20 }],
+      lines: [{ text: symbol, color: "rgba(140,150,160,0.07)", fontSize: 72 }, { text: TF_LABEL[tf], color: "rgba(140,150,160,0.12)", fontSize: 20 }],
     });
     this.candles = this.chart.addSeries(CandlestickSeries, {
       upColor: "#26a69a", downColor: "#ef5350", borderVisible: false, wickUpColor: "#26a69a", wickDownColor: "#ef5350",
-      // keep session levels, the risk level and stops on screen (reversion tiers are left out: they'd squash the chart)
+      // keep session levels, the risk level and stops on screen (pullback tiers and far halt bands are left out)
       autoscaleInfoProvider: (original: () => any) => {
         const res = original();
-        if (!res) return res;
+        if (!res || this.tf === "1d") return res;
         let { minValue, maxValue } = res.priceRange;
         for (const [name, ln] of this.lines) {
-          if (name.startsWith("rev")) continue;
+          if (name.startsWith("rev") || name.startsWith("draw")) continue;
           const p = ln.options().price;
-          // a halt band far from price (e.g. 20% overnight) would flatten the candles: show it only when near
           if (name.startsWith("luld") && Math.abs(p - res.priceRange.maxValue) > 0.15 * res.priceRange.maxValue
               && Math.abs(p - res.priceRange.minValue) > 0.15 * res.priceRange.minValue) continue;
           if (p < minValue) minValue = p;
@@ -82,41 +103,38 @@ class ChartView {
       },
     });
     this.vwapOld = this.chart.addSeries(LineSeries, { color: "rgba(245,197,66,0.35)", lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
-    this.vwapNow = this.chart.addSeries(LineSeries, { color: VWAP_COLOR, lineWidth: 2, priceLineVisible: false, lastValueVisible: true, title: "VWAP" });
-    // Dragging a line: the pre-entry risk level (any direction) or a stop after entry (engine: tighten-only, or looser while still at/past break-even).
+    this.vwapNow = this.chart.addSeries(LineSeries, { color: VWAP_COLOR, lineWidth: 2, priceLineVisible: false, lastValueVisible: tf !== "1d", title: "VWAP" });
+
+    // ---- hover readout (top right) and drawing overlays
+    this.tip = document.createElement("div");
+    this.tip.className = "candletip hidden";
+    el.style.position = "relative";
+    el.appendChild(this.tip);
+    this.measureBox = document.createElement("div");
+    this.measureBox.className = "measure hidden";
+    el.appendChild(this.measureBox);
+    this.menu = document.createElement("div");
+    this.menu.className = "ctxmenu hidden";
+    el.appendChild(this.menu);
+
+    // ---- pointer: drag drawings, measure corners and the app's lines (risk level, stops, target)
     el.addEventListener("mousedown", (e) => {
-      if (e.button !== 0 || e.ctrlKey || e.shiftKey) return;
-      const y = e.clientY - el.getBoundingClientRect().top;
-      for (const [name, price] of this.draggable()) {
-        const c = this.candles.priceToCoordinate(price);
-        if (c !== null && Math.abs(c - y) <= 7) {
-          this.drag = { name, price };
-          this.chart.applyOptions({ handleScroll: false, handleScale: false });
-          el.style.cursor = "ns-resize";
-          e.preventDefault();
-          e.stopPropagation();
-          return;
-        }
-      }
+      if (e.button !== 0 || e.ctrlKey || e.shiftKey || this.tool) return;
+      const r = el.getBoundingClientRect();
+      const hit = this.hitTest(e.clientX - r.left, e.clientY - r.top);
+      if (!hit) return;
+      this.drag = hit;
+      this.chart.applyOptions({ handleScroll: false, handleScale: false });
+      e.preventDefault();
+      e.stopPropagation();
     }, true);
     window.addEventListener("mousemove", (e) => {
-      const y = e.clientY - el.getBoundingClientRect().top;
-      if (this.drag) {
-        const p = this.candles.coordinateToPrice(y);
-        if (p !== null) {
-          this.drag.price = Math.round((p as number) * 100) / 100;
-          const ln = this.lines.get(this.drag.name);
-          ln?.applyOptions({ price: this.drag.price });
-          this.onDragMove(this.drag.name, this.drag.price);
-        }
-        return;
-      }
-      if (e.target instanceof Node && el.contains(e.target)) {
-        const near = this.draggable().some(([, price]) => {
-          const c = this.candles.priceToCoordinate(price);
-          return c !== null && Math.abs(c - y) <= 7;
-        });
-        el.style.cursor = near ? "ns-resize" : "";
+      const r = el.getBoundingClientRect();
+      const x = e.clientX - r.left, y = e.clientY - r.top;
+      if (this.drag) return this.dragTo(x, y);
+      if (e.target instanceof Node && el.contains(e.target) && !this.tool) {
+        const h = this.hitTest(x, y);
+        el.style.cursor = !h ? "" : h.kind === "line" || h.kind === "hline" ? "ns-resize" : h.kind === "trend-move" ? "move" : "nwse-resize";
       }
     });
     window.addEventListener("mouseup", () => {
@@ -126,43 +144,32 @@ class ChartView {
       this.justDragged = Date.now();
       this.chart.applyOptions({ handleScroll: true, handleScale: true });
       el.style.cursor = "";
-      this.onDragEnd(d.name, d.price);
+      if (d.kind === "line") this.onDragEnd(d.name, d.price);
+      else if (d.kind !== "measure-corner") this.onDrawingsChanged();
     });
-    // Hover a candle: its high/low, and how far the stop sits beyond it.
-    this.tip = document.createElement("div");
-    this.tip.className = "candletip hidden";
-    el.style.position = "relative";
-    el.appendChild(this.tip);
-    this.chart.subscribeCrosshairMove((param) => {
-      const bar = param.time !== undefined && param.point ? (param.seriesData.get(this.candles) as Bar | undefined) : undefined;
-      if (!bar || bar.high === undefined) { this.tip.classList.add("hidden"); return; }
-      this.tip.innerHTML = this.describe(bar);
-      this.tip.classList.remove("hidden");
-    });
-    // ---- drawing tools
-    this.measureBox = document.createElement("div");
-    this.measureBox.className = "measure hidden";
-    el.appendChild(this.measureBox);
-    this.menu = document.createElement("div");
-    this.menu.className = "ctxmenu hidden";
-    this.menu.innerHTML = `<button data-t="hline">Horizontal line</button><button data-t="trend">Trend line</button>
-      <button data-t="measure">Measure (peak to trough)</button><button data-t="clear">Delete drawings</button>`;
-    el.appendChild(this.menu);
+
+    // ---- right-click menu
     el.addEventListener("contextmenu", (e) => {
       e.preventDefault();
       const r = el.getBoundingClientRect();
+      const h = this.hitTest(e.clientX - r.left, e.clientY - r.top);
+      this.menuTarget = h && (h.kind === "hline" || h.kind === "trend-move" || h.kind === "trend-end") ? h.id : null;
+      this.menu.innerHTML = (this.menuTarget !== null ? `<button data-t="delete">Delete this line</button>` : "") +
+        `<button data-t="hline">Horizontal line</button><button data-t="trend">Trend line</button>
+         <button data-t="measure">Measure (peak to trough)</button><button data-t="clear">Delete all drawings</button>`;
+      this.menu.querySelectorAll<HTMLButtonElement>("button").forEach((b) => (b.onclick = (ev) => {
+        ev.stopPropagation();
+        this.menu.classList.add("hidden");
+        const t = b.dataset.t!;
+        if (t === "delete" && this.menuTarget !== null) return this.removeDrawing(this.menuTarget);
+        if (t === "clear") { for (const d of [...this.getDrawings()]) this.removeDrawing(d.id); this.measure = null; this.drawMeasure(); return; }
+        this.setTool(t as any);
+      }));
       this.menu.style.left = `${Math.min(e.clientX - r.left, r.width - 190)}px`;
-      this.menu.style.top = `${Math.min(e.clientY - r.top, r.height - 130)}px`;
+      this.menu.style.top = `${Math.min(e.clientY - r.top, r.height - 150)}px`;
       this.menu.classList.remove("hidden");
     });
     this.menu.addEventListener("mousedown", (e) => e.stopPropagation());
-    this.menu.querySelectorAll<HTMLButtonElement>("button").forEach((b) => (b.onclick = (e) => {
-      e.stopPropagation();
-      this.menu.classList.add("hidden");
-      const t = b.dataset.t!;
-      if (t === "clear") return this.clearDrawings();
-      this.setTool(t as any);
-    }));
     window.addEventListener("mousedown", (e) => { if (!this.menu.contains(e.target as Node)) this.menu.classList.add("hidden"); });
     // Drawing clicks use the page's own click events: the chart library merges two quick clicks into a double-click.
     el.addEventListener("click", (e) => {
@@ -172,29 +179,137 @@ class ChartView {
       this.toolClick(e.clientX - r.left, e.clientY - r.top);
       e.stopPropagation();
     }, true);
+
     this.chart.timeScale().subscribeVisibleLogicalRangeChange(() => this.drawMeasure());
     this.chart.subscribeCrosshairMove((param) => {
-      if (this.tool === "measure" && this.anchor && param.point && !this.measureEnd) {
+      const bar = param.time !== undefined && param.point ? (param.seriesData.get(this.candles) as Bar | undefined) : undefined;
+      if (!bar || bar.high === undefined) this.tip.classList.add("hidden");
+      else { this.tip.innerHTML = this.describe(bar); this.tip.classList.remove("hidden"); }
+      if (this.tool === "measure" && this.anchor && param.point) {
         const price = this.candles.coordinateToPrice(param.point.y);
         const time = this.chart.timeScale().coordinateToTime(param.point.x);
-        if (price !== null && time !== null) this.drawMeasure({ time: time as number, price: price as number });
+        if (price !== null && time !== null) {
+          this.measure = { t1: this.anchor.time, p1: this.anchor.price, t2: time as number, p2: price as number };
+          this.drawMeasure();
+        }
       }
+      if (this.syncing) return;                              // moved by another chart: don't echo back
+      if (!param.point) return this.onCrosshair(null, null);
+      const price = this.candles.coordinateToPrice(param.point.y) as number | null;
+      const time = (param.time as number | undefined) ?? (this.chart.timeScale().coordinateToTime(param.point.x) as number | null);
+      this.onCrosshair(time ?? null, price);
     });
     this.chart.subscribeClick((param) => {
       const ev = param.sourceEvent;
       if (!ev || !param.point) return;
       if (Date.now() - this.justDragged < 300) return;      // the click that ends a drag
-      if (this.tool || Date.now() - this.toolAt < 400) return;   // drawing clicks are handled below
+      if (this.tool || Date.now() - this.toolAt < 400) return;   // drawing clicks are handled above
       const price = this.candles.coordinateToPrice(param.point.y) ?? undefined;
       const bar = param.time !== undefined ? (param.seriesData.get(this.candles) as Bar | undefined) : undefined;
       onClick({ price: price === null ? undefined : (price as number), bar, ctrl: ev.ctrlKey, shift: ev.shiftKey });
     });
   }
 
+  snap(t: number): number { return t - (((t % this.sec) + this.sec) % this.sec); }
+
+  /** Show the crosshair where another chart's cursor is (same time and price). */
+  showCrosshair(time: number | null, price: number | null) {
+    this.syncing = true;
+    try {
+      if (time === null || price === null || !this.data.length) this.chart.clearCrosshairPosition();
+      else {
+        const t = Math.min(this.snap(time), this.data[this.data.length - 1].time);
+        this.chart.setCrosshairPosition(price, t as UTCTimestamp, this.candles);
+      }
+    } catch { /* time not on this chart */ }
+    this.syncing = false;
+  }
+
+  // ---------------------------------------------------------------- hit testing and dragging
+  xy(t: number, p: number): [number, number] | null {
+    const x = this.chart.timeScale().timeToCoordinate(this.snap(t) as UTCTimestamp);
+    const y = this.candles.priceToCoordinate(p);
+    return x === null || y === null ? null : [x, y];
+  }
+
+  hitTest(x: number, y: number): DragState | null {
+    if (this.measure && !this.measureBox.classList.contains("hidden")) {
+      const b = this.measureBox;
+      const l = b.offsetLeft, t = b.offsetTop, rgt = l + b.offsetWidth, btm = t + b.offsetHeight;
+      if (Math.hypot(x - l, y - btm) <= 9) return { kind: "measure-corner", corner: "bl" };
+      if (Math.hypot(x - rgt, y - t) <= 9) return { kind: "measure-corner", corner: "tr" };
+    }
+    for (const d of this.getDrawings()) {
+      if (d.kind === "hline") {
+        const c = this.candles.priceToCoordinate(d.price);
+        if (c !== null && Math.abs(c - y) <= 5) return { kind: "hline", id: d.id };
+        continue;
+      }
+      const a = this.xy(d.t1, d.p1), b = this.xy(d.t2, d.p2);
+      if (!a || !b) continue;
+      if (Math.hypot(x - a[0], y - a[1]) <= 8) return { kind: "trend-end", id: d.id, end: 1 };
+      if (Math.hypot(x - b[0], y - b[1]) <= 8) return { kind: "trend-end", id: d.id, end: 2 };
+      const len2 = (b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2;
+      const u = len2 ? Math.max(0, Math.min(1, ((x - a[0]) * (b[0] - a[0]) + (y - a[1]) * (b[1] - a[1])) / len2)) : 0;
+      if (Math.hypot(x - (a[0] + u * (b[0] - a[0])), y - (a[1] + u * (b[1] - a[1]))) <= 5) {
+        return { kind: "trend-move", id: d.id, x0: x, y0: y, orig: { x1: a[0], y1: a[1], x2: b[0], y2: b[1] } };
+      }
+    }
+    for (const [name, price] of this.draggable()) {
+      const c = this.candles.priceToCoordinate(price);
+      if (c !== null && Math.abs(c - y) <= 7) return { kind: "line", name, price };
+    }
+    return null;
+  }
+
+  dragTo(x: number, y: number) {
+    const d = this.drag!;
+    const p = this.candles.coordinateToPrice(y) as number | null;
+    const toT = (px: number) => this.chart.timeScale().coordinateToTime(px) as number | null;
+    if (d.kind === "line") {
+      if (p === null) return;
+      d.price = Math.round(p * 100) / 100;
+      this.lines.get(d.name)?.applyOptions({ price: d.price });
+      this.onDragMove(d.name, d.price);
+      return;
+    }
+    if (d.kind === "measure-corner") {
+      const m = this.measure, t = toT(x);
+      if (!m || p === null || t === null) return;
+      // bottom-left moves the earlier time and the lower price; top-right the later time and the higher price
+      const early = m.t1 <= m.t2 ? 1 : 2, low = m.p1 <= m.p2 ? 1 : 2;
+      const tk = (d.corner === "bl") === (early === 1) ? "t1" : "t2";
+      const pk = (d.corner === "bl") === (low === 1) ? "p1" : "p2";
+      (m as any)[tk] = t; (m as any)[pk] = Math.round(p * 100) / 100;
+      this.drawMeasure();
+      return;
+    }
+    const dr = this.getDrawings().find((g) => g.id === d.id);
+    if (!dr) return;
+    if (d.kind === "hline" && dr.kind === "hline") {
+      if (p !== null) dr.price = Math.round(p * 100) / 100;
+    } else if (dr.kind === "trend") {
+      if (d.kind === "trend-end") {
+        const t = toT(x);
+        if (t === null || p === null) return;
+        if (d.end === 1) { dr.t1 = t; dr.p1 = Math.round(p * 100) / 100; } else { dr.t2 = t; dr.p2 = Math.round(p * 100) / 100; }
+      } else if (d.kind === "trend-move") {
+        const dx = x - d.x0, dy = y - d.y0;
+        const t1 = toT(d.orig.x1 + dx), t2 = toT(d.orig.x2 + dx);
+        const p1 = this.candles.coordinateToPrice(d.orig.y1 + dy) as number | null;
+        const p2 = this.candles.coordinateToPrice(d.orig.y2 + dy) as number | null;
+        if (t1 === null || t2 === null || p1 === null || p2 === null) return;
+        Object.assign(dr, { t1, t2, p1: Math.round(p1 * 100) / 100, p2: Math.round(p2 * 100) / 100 });
+      }
+    }
+    this.renderDrawings();
+  }
+
+  // ---------------------------------------------------------------- drawing tools
   setTool(t: "hline" | "trend" | "measure" | null) {
     this.tool = t;
     this.anchor = null;
-    if (t === "measure" || t === null) { this.measureEnd = null; this.measureBox.classList.add("hidden"); }
+    if (t === "measure" || t === null) { this.measure = null; this.drawMeasure(); }
     this.onTool(t === "hline" ? "Click the chart to place a horizontal line (Esc cancels)"
       : t === "trend" ? "Click the start, then the end of the trend line (Esc cancels)"
       : t === "measure" ? "Click a peak, then a trough (or the other way) to measure (Esc cancels)" : "");
@@ -206,64 +321,73 @@ class ChartView {
     if (price === null) return;
     const p = Math.round(price * 100) / 100;
     if (this.tool === "hline") {
-      const line = this.candles.createPriceLine({ price: p, color: "#e6edf3", lineWidth: 1, lineStyle: LineStyle.Solid, axisLabelVisible: true, title: "line" });
-      this.drawings.push({ kind: "hline", line });
       this.tool = null;
-      return;
+      return this.addDrawing({ id: 0, kind: "hline", price: p });
     }
     if (time === null) return this.onTool("Click on the candles, not past the last bar");
-    if (!this.anchor) {
-      this.anchor = { time, price: p };
-      if (this.tool === "measure") this.measureEnd = null;
-      return;
-    }
+    if (!this.anchor) { this.anchor = { time, price: p }; return; }
     if (this.tool === "trend") {
-      if (time === this.anchor.time) return;
-      const pts = [this.anchor, { time, price: p }].sort((a, b) => a.time - b.time);
-      const series = this.chart.addSeries(LineSeries, { color: "#e6edf3", lineWidth: 1, priceLineVisible: false,
-        lastValueVisible: false, crosshairMarkerVisible: false, autoscaleInfoProvider: () => null });
-      series.setData(pts.map((q) => ({ time: q.time as UTCTimestamp, value: q.price })));
-      this.drawings.push({ kind: "trend", series });
+      if (this.snap(time) === this.snap(this.anchor.time)) return;
+      const a = this.anchor;
       this.tool = null; this.anchor = null;
-      return;
+      return this.addDrawing({ id: 0, kind: "trend", t1: a.time, p1: a.price, t2: time, p2: p });
     }
     if (this.tool === "measure") {
-      this.measureEnd = { time, price: p };
+      this.measure = { t1: this.anchor.time, p1: this.anchor.price, t2: time, p2: p };
+      this.tool = null;                                   // the box stays; drag its corners to adjust
       this.drawMeasure();
-      this.tool = null;                                   // the box stays until the next measure or Esc
     }
   }
 
-  drawMeasure(live?: { time: number; price: number }) {
-    const a = this.anchor, b = live ?? this.measureEnd;
-    if (!a || !b) return;
-    const ts = this.chart.timeScale();
-    const x1 = ts.timeToCoordinate(a.time as UTCTimestamp), x2 = ts.timeToCoordinate(b.time as UTCTimestamp);
-    const y1 = this.candles.priceToCoordinate(a.price), y2 = this.candles.priceToCoordinate(b.price);
-    if (x1 === null || x2 === null || y1 === null || y2 === null) { this.measureBox.classList.add("hidden"); return; }
-    const d = b.price - a.price, pct = (d / a.price) * 100;
-    const secs = Math.abs(b.time - a.time);
-    const dur = secs >= 3600 ? `${Math.floor(secs / 3600)}h ${Math.round((secs % 3600) / 60)}m` : secs >= 60 ? `${Math.round(secs / 60)} min` : `${secs}s`;
-    const bars = Math.round(secs / (this.tf === "5s" ? 5 : 60));
-    const m = this.measureBox;
-    m.className = `measure ${d >= 0 ? "up" : "down"}`;
-    m.style.left = `${Math.min(x1, x2)}px`; m.style.top = `${Math.min(y1, y2)}px`;
-    m.style.width = `${Math.max(2, Math.abs(x2 - x1))}px`; m.style.height = `${Math.max(2, Math.abs(y2 - y1))}px`;
-    m.innerHTML = `<span>${d >= 0 ? "+" : ""}${d.toFixed(2)} (${pct >= 0 ? "+" : ""}${pct.toFixed(1)}%) · ${bars} bars · ${dur}</span>`;
-  }
-
-  clearDrawings() {
-    for (const d of this.drawings) {
-      if (d.line) this.candles.removePriceLine(d.line);
-      if (d.series) this.chart.removeSeries(d.series);
+  /** Draw every shared drawing on this chart (snapped to this chart's bars). */
+  renderDrawings() {
+    const keep = new Set<number>();
+    for (const d of this.getDrawings()) {
+      keep.add(d.id);
+      let r = this.drawn.get(d.id);
+      if (!r) { r = {}; this.drawn.set(d.id, r); }
+      if (d.kind === "hline") {
+        if (r.line) r.line.applyOptions({ price: d.price });
+        else r.line = this.candles.createPriceLine({ price: d.price, color: "#e6edf3", lineWidth: 1, lineStyle: LineStyle.Solid, axisLabelVisible: true, title: "line" });
+        continue;
+      }
+      const pts = [{ t: this.snap(d.t1), p: d.p1 }, { t: this.snap(d.t2), p: d.p2 }].sort((a, b) => a.t - b.t);
+      if (!r.series) {
+        r.series = this.chart.addSeries(LineSeries, { color: "#e6edf3", lineWidth: 2, priceLineVisible: false,
+          lastValueVisible: false, crosshairMarkerVisible: false, autoscaleInfoProvider: () => null });
+      }
+      r.series.setData(pts[0].t === pts[1].t ? [] : pts.map((q) => ({ time: q.t as UTCTimestamp, value: q.p })));
     }
-    this.drawings = [];
-    this.setTool(null);
+    for (const [id, r] of [...this.drawn]) {
+      if (keep.has(id)) continue;
+      if (r.line) this.candles.removePriceLine(r.line);
+      if (r.series) this.chart.removeSeries(r.series);
+      this.drawn.delete(id);
+    }
   }
 
+  drawMeasure() {
+    const m = this.measure, box = this.measureBox;
+    if (!m) { box.classList.add("hidden"); return; }
+    const a = this.xy(m.t1, m.p1), b = this.xy(m.t2, m.p2);
+    if (!a || !b) { box.classList.add("hidden"); return; }
+    const d = m.p2 - m.p1, pct = (d / m.p1) * 100;
+    const secs = Math.abs(m.t2 - m.t1);
+    const dur = secs >= 86400 ? `${Math.round(secs / 86400)} days` : secs >= 3600 ? `${Math.floor(secs / 3600)}h ${Math.round((secs % 3600) / 60)}m`
+      : secs >= 60 ? `${Math.round(secs / 60)} min` : `${secs}s`;
+    const bars = Math.round(secs / this.sec);
+    box.className = `measure ${d >= 0 ? "up" : "down"}`;
+    box.style.left = `${Math.min(a[0], b[0])}px`; box.style.top = `${Math.min(a[1], b[1])}px`;
+    box.style.width = `${Math.max(2, Math.abs(b[0] - a[0]))}px`; box.style.height = `${Math.max(2, Math.abs(b[1] - a[1]))}px`;
+    box.innerHTML = `<span>${d >= 0 ? "+" : ""}${d.toFixed(2)} (${pct >= 0 ? "+" : ""}${pct.toFixed(1)}%) · ${bars} bars · ${dur}</span><i class="h bl"></i><i class="h tr"></i>`;
+  }
+
+  // ---------------------------------------------------------------- data
   setBars(bars: Bar[]) {
     this.data = bars.map((b) => ({ ...b, time: ct(b.time) }));
     this.candles.setData(this.data as any);
+    this.renderDrawings();
+    this.drawMeasure();
   }
 
   updateBar(b: Bar | null) {
@@ -277,7 +401,8 @@ class ChartView {
   }
 
   setVwap(segments: { time: number; value: number }[][]) {
-    const bucket = this.tf === "5s" ? 5 : 60;
+    if (this.tf === "1d") { this.vwapOld.setData([]); this.vwapNow.setData([]); return; }
+    const bucket = this.sec;
     const norm = (seg: { time: number; value: number }[]) => {
       const m = new Map<number, number>();
       for (const p of seg) m.set(p.time - (p.time % bucket), p.value);
@@ -292,15 +417,14 @@ class ChartView {
   }
 
   updateVwap(t: number, v: number | null) {
-    if (v === null) return;
-    const bucket = this.tf === "5s" ? 5 : 60;
-    try { this.vwapNow.update({ time: ct(t - (t % bucket)), value: v }); } catch { /* new segment: next init redraws */ }
+    if (v === null || this.tf === "1d") return;
+    try { this.vwapNow.update({ time: ct(t - (t % this.sec)), value: v }); } catch { /* new segment: next init redraws */ }
   }
 
   /** Keep a named horizontal line in sync; null removes it. */
   line(name: string, price: number | null | undefined, color: string, title: string, style = LineStyle.Solid, width: 1 | 2 | 3 = 1) {
     const cur = this.lines.get(name);
-    if (this.drag && this.drag.name === name) return;
+    if (this.drag && this.drag.kind === "line" && this.drag.name === name) return;
     if (price === null || price === undefined || !isFinite(price)) {
       if (cur) { this.candles.removePriceLine(cur); this.lines.delete(name); }
       return;
@@ -314,6 +438,23 @@ class ChartView {
   }
 }
 
+/** Bars of `sec` seconds built from smaller bars (epoch times). Daily bars start at ET midnight. */
+function aggregateBars(bars: Bar[], sec: number): Bar[] {
+  const out: Bar[] = [];
+  for (const b of bars) {
+    const t = sec === 86400 ? etMidnight(b.time) : b.time - (b.time % sec);
+    const o = out[out.length - 1];
+    if (o && o.time === t) { o.high = Math.max(o.high, b.high); o.low = Math.min(o.low, b.low); o.close = b.close; }
+    else if (!o || t > o.time) out.push({ ...b, time: t });
+  }
+  return out;
+}
+function etMidnight(t: number): number {
+  const local = t + etOffset(t);                 // ET wall clock as if UTC
+  const mid = local - (local % 86400);
+  return mid - etOffset(t);
+}
+
 // ---------------------------------------------------------------- app
 class App {
   ws!: WebSocket;
@@ -325,12 +466,16 @@ class App {
   updateAvailable = false;
   flipMode = false;          // choosing the risk level for a flip
   showPnl = false;           // today's P&L is hidden until clicked
+  panelTf: TF[] = ["1m", "5s"];
+  raw = { b5s: [] as Bar[], b1m: [] as Bar[], d1: [] as Bar[], vwap: [] as any[] };
+  drawings = new Map<string, Drawing[]>();   // per ticker, shared by every chart
+  drawSeq = 1;
 
   constructor() {
     this.connect();
     window.addEventListener("keydown", (e) => {
       if ((e.target as HTMLElement)?.tagName === "INPUT") return;
-      if (e.key === "Escape" && this.views.some((v) => v.tool || v.measureEnd)) {
+      if (e.key === "Escape" && this.views.some((v) => v.tool || v.measure)) {
         for (const v of this.views) v.setTool(null);
         e.preventDefault();
         return;
@@ -348,6 +493,12 @@ class App {
     window.addEventListener("blur", () => this.keys.keyUp({ code: "KeyA" }));
     this.buildHelp();
     this.buildButtons();
+    document.querySelectorAll<HTMLElement>(".tabs").forEach((bar) => {
+      const i = Number(bar.dataset.p);
+      bar.innerHTML = (["5s", "1m", "15m", "1d"] as TF[]).map((tf) => `<button data-tf="${tf}">${TF_LABEL[tf]}</button>`).join("");
+      bar.querySelectorAll<HTMLButtonElement>("button").forEach((b) => (b.onclick = () => { b.blur(); this.setPanelTf(i, b.dataset.tf as TF); }));
+    });
+    this.markTabs();
     document.getElementById("hud")!.addEventListener("click", (e) => {
       if ((e.target as HTMLElement).closest("#daypnl")) { this.showPnl = !this.showPnl; if (this.snap) this.renderHud(this.snap); }
     });
@@ -379,6 +530,8 @@ class App {
       case "exit_partial": return this.send("exit_partial", { fraction: a.fraction });
       case "level_key": return this.send("level_key", { key: a.key });
       case "auto_exit": return this.send("auto_exit");
+      case "flip": return this.startFlip();
+      case "guard_ack": return this.send("guard_ack");
       case "stop": return this.send("stop", { which: a.which });
       case "target": return this.send("target", { r: a.r });
       case "target_size": return this.send("target_size");
@@ -394,41 +547,31 @@ class App {
 
   onMessage(m: any) {
     if (m.type === "init") {
-      if (this.views.length && m.symbol !== this.symbol) {
-        for (const v of this.views) v.chart.remove();
-        this.views = [];
-      }
+      const switched = m.symbol !== this.symbol;
       this.symbol = m.symbol;
-      if (!this.views.length) {
-        const click = (p: { price?: number; bar?: Bar; ctrl: boolean; shift: boolean }) => this.onChartClick(p);
-        this.views = [
-          new ChartView(document.getElementById("chart1m")!, "1m", m.symbol, click),
-          new ChartView(document.getElementById("chart5s")!, "5s", m.symbol, click),
-        ];
-        for (const v of this.views) {
-          v.draggable = () => this.draggableLines();
-          v.describe = (bar) => this.describeCandle(bar);
-          v.onTool = (msg) => { if (msg) this.toast(msg, "info"); };
-          v.onDragMove = (name, price) => { for (const o of this.views) if (o !== v) o.lines.get(name)?.applyOptions({ price }); };
-          v.onDragEnd = (name, price) => {
-            if (name === "level") this.send("level", { price });
-            else if (name.startsWith("ord:")) this.send("stop", { price });
-          };
-        }
-      }
-      this.views[0].setBars(m.bars["1m"]);
-      this.views[1].setBars(m.bars["5s"]);
-      for (const v of this.views) v.setVwap(m.bars.vwap);
+      this.raw = { b5s: m.bars["5s"], b1m: m.bars["1m"], d1: m.bars["1d"] || [], vwap: m.bars.vwap };
+      if (switched || !this.views.length) this.buildViews();
+      else for (const v of this.views) this.loadView(v);
       this.render(m.snapshot);
     } else if (m.type === "update") {
       if (m.symbol !== this.symbol) return;
-      this.views[0]?.updateBar(m.bar1m);
-      this.views[1]?.updateBar(m.bar5s);
+      mergeBar(this.raw.b5s, m.bar5s);
+      mergeBar(this.raw.b1m, m.bar1m);
+      for (const v of this.views) {
+        if (v.tf === "5s") v.updateBar(m.bar5s);
+        else if (v.tf === "1m") v.updateBar(m.bar1m);
+        else if (m.bar1m) {
+          const start = v.tf === "15m" ? m.bar1m.time - (m.bar1m.time % 900) : etMidnight(m.bar1m.time);
+          const agg = aggregateBars(this.raw.b1m.filter((x) => x.time >= start), v.sec);
+          v.updateBar(agg[agg.length - 1] ?? null);
+        }
+      }
       const t = m.bar5s?.time;
       if (t) for (const v of this.views) v.updateVwap(t, m.vwap);
       this.render(m.snapshot);
       this.renderAlerts(m.alerts);
       this.renderMovers(m.movers || []);
+      this.renderBook(m.book, m.tape || []);
       this.updateAvailable = !!m.update_available;
     } else if (m.type === "result") {
       if (!m.ok) this.toast(`${m.cmd}: ${m.error}`, "warn");
@@ -436,6 +579,86 @@ class App {
       else if (m.cmd === "enter") this.toast(`entry sent: ${m.shares} shares ${m.warnings?.join(", ") ?? ""}`, "info");
       else if (m.cmd === "target_size") this.toast(`target size ${fmtSize(m.size)}`, "info");
     }
+  }
+
+  buildViews() {
+    for (const v of this.views) v.chart.remove();
+    this.views = [];
+    ["chart1m", "chart5s"].forEach((id, i) => this.views.push(this.makeView(document.getElementById(id)!, this.panelTf[i])));
+  }
+
+  makeView(el: HTMLElement, tf: TF): ChartView {
+    el.innerHTML = "";
+    const v = new ChartView(el, tf, this.symbol, (p) => this.onChartClick(p));
+    v.draggable = () => this.draggableLines();
+    v.describe = (bar) => this.describeCandle(bar);
+    v.onTool = (msg) => { if (msg) this.toast(msg, "info"); };
+    v.onDragMove = (name, price) => { for (const o of this.views) if (o !== v) o.lines.get(name)?.applyOptions({ price }); };
+    v.onDragEnd = (name, price) => {
+      if (name === "level") this.send("level", { price });
+      else if (name === "target") this.send("target", { price });
+      else if (name.startsWith("ord:")) this.send("stop", { price });
+    };
+    v.getDrawings = () => this.myDrawings();
+    v.addDrawing = (d) => { d.id = this.drawSeq++; this.myDrawings().push(d); this.redraw(); };
+    v.removeDrawing = (id) => { const l = this.myDrawings(); const i = l.findIndex((d) => d.id === id); if (i >= 0) l.splice(i, 1); this.redraw(); };
+    v.onDrawingsChanged = () => this.redraw();
+    v.onCrosshair = (t, p) => { for (const o of this.views) if (o !== v) o.showCrosshair(t, p); };
+    this.loadView(v);
+    return v;
+  }
+
+  loadView(v: ChartView) {
+    const r = this.raw;
+    const bars = v.tf === "5s" ? r.b5s : v.tf === "1m" ? r.b1m : v.tf === "15m" ? aggregateBars(r.b1m, 900)
+      : (() => { const today = aggregateBars(r.b1m, 86400); const first = today.length ? today[0].time : Infinity;
+                 return r.d1.filter((b) => b.time < first).concat(today); })();
+    v.setBars(bars);
+    v.setVwap(r.vwap);
+  }
+
+  setPanelTf(i: number, tf: TF) {
+    if (this.panelTf[i] === tf) return;
+    this.panelTf[i] = tf;
+    const old = this.views[i];
+    old.chart.remove();
+    this.views[i] = this.makeView(old.el, tf);
+    this.markTabs();
+    if (this.snap) this.render(this.snap);
+  }
+
+  markTabs() {
+    document.querySelectorAll<HTMLElement>(".tabs").forEach((bar) => {
+      const i = Number(bar.dataset.p);
+      bar.querySelectorAll<HTMLButtonElement>("button").forEach((b) => b.classList.toggle("on", b.dataset.tf === this.panelTf[i]));
+    });
+  }
+
+  myDrawings(): Drawing[] {
+    if (!this.drawings.has(this.symbol)) this.drawings.set(this.symbol, []);
+    return this.drawings.get(this.symbol)!;
+  }
+
+  redraw() { for (const v of this.views) v.renderDrawings(); }
+
+  renderBook(book: any, tape: any[]) {
+    const el = document.getElementById("l2")!;
+    const n2 = (x: number) => x.toFixed(2);
+    const sz = (z: number) => (z >= 1000 ? `${(z / 100).toFixed(0)}` : `${(z / 100).toFixed(z % 100 ? 1 : 0)}`);
+    if (!book) {
+      el.innerHTML = `<div class="muted l2none">No Level 2 for this ticker. In Paper it needs an IBKR depth subscription (e.g. NASDAQ TotalView-OpenView + its EDS add-on).</div>`;
+    } else {
+      const maxZ = Math.max(1, ...book.bids.map((b: any) => b[1]), ...book.asks.map((a: any) => a[1]));
+      const row = (side: string, [p, z, v]: [number, number, string]) =>
+        `<div class="l2row ${side}"><i style="width:${Math.round((z / maxZ) * 100)}%"></i><span>${n2(p)}</span><span>${sz(z)}</span><span class="muted">${v ?? ""}</span></div>`;
+      el.innerHTML = `<div class="l2head"><span>Price</span><span>Size(00)</span><span>Venue</span></div>` +
+        book.asks.slice(0, 10).reverse().map((a: any) => row("ask", a)).join("") +
+        `<div class="l2spread">spread ${book.asks[0] && book.bids[0] ? n2(book.asks[0][0] - book.bids[0][0]) : "—"}</div>` +
+        book.bids.slice(0, 10).map((b: any) => row("bid", b)).join("");
+    }
+    const ts = document.getElementById("tape")!;
+    ts.innerHTML = tape.slice().reverse().map(([t, p, z, side]: [number, number, number, string]) =>
+      `<div class="tp ${side}"><span>${new Date(t * 1000).toLocaleTimeString("en-US", { timeZone: "America/New_York", hour12: false })}</span><span>${p.toFixed(2)}</span><span>${z}</span></div>`).join("");
   }
 
   focus(sym: string) {
@@ -457,7 +680,9 @@ class App {
       const lvl = s.trader_level ?? this.autoLevel();
       return lvl != null ? [["level", lvl]] : [];
     }
-    return s.orders.filter((o: any) => o.role === "stop" && o.stop != null).map((o: any) => [`ord:${o.id}`, o.stop]);
+    const out: [string, number][] = s.orders.filter((o: any) => o.role === "stop" && o.stop != null).map((o: any) => [`ord:${o.id}`, o.stop]);
+    if (s.position.target != null) out.push(["target", s.position.target]);
+    return out;
   }
 
   autoLevel(): number | null {
@@ -698,25 +923,26 @@ class App {
   }
 
   buildButtons() {
-    const btns: [string, Action][] = [
-      ["Long", { kind: "enter", side: "long", big: false }], ["Big long", { kind: "enter", side: "long", big: true }],
-      ["Short", { kind: "enter", side: "short", big: false }], ["Big short", { kind: "enter", side: "short", big: true }],
-      ["Stop BE", { kind: "stop", which: "BE" }], ["Stop 1R", { kind: "stop", which: "1R" }],
-      ["Slide", { kind: "stop", which: "slide" }], ["Sell ½", { kind: "exit_partial", fraction: 0.5 }],
-      ["Sell ¼", { kind: "exit_partial", fraction: 0.25 }], ["Close", { kind: "exit_full" }],
-      ["Target 5R", { kind: "target", r: 5 as any }], ["Target size", { kind: "target_size" }],
-      ["Esc", { kind: "escape" }], ["PANIC", { kind: "panic", all: false }],
+    const btns: [string, string, Action][] = [
+      ["Long", "A+F", { kind: "enter", side: "long", big: false }], ["Big long", "Shift+F", { kind: "enter", side: "long", big: true }],
+      ["Short", "A+S", { kind: "enter", side: "short", big: false }], ["Big short", "Shift+S", { kind: "enter", side: "short", big: true }],
+      ["Stop BE", "B", { kind: "stop", which: "BE" }], ["Stop 1R", "1", { kind: "stop", which: "1R" }],
+      ["Slide", "G", { kind: "stop", which: "slide" }], ["Sell ½", "R", { kind: "exit_partial", fraction: 0.5 }],
+      ["Sell ¼", "Shift+R", { kind: "exit_partial", fraction: 0.25 }], ["Close", "A+R", { kind: "exit_full" }],
+      ["Target 5R", "Ctrl+5", { kind: "target", r: 5 as any }], ["Target size", "V", { kind: "target_size" }],
+      ["No 5R exit", "Shift+V", { kind: "auto_exit" }],
+      ["Esc", "Esc", { kind: "escape" }], ["PANIC", "Ctrl+X", { kind: "panic", all: false }],
     ];
     const el = document.getElementById("buttons")!;
     const flip = document.createElement("button");
-    flip.textContent = "Flip";
+    flip.innerHTML = "Flip <kbd>Ctrl+F</kbd>";
     flip.className = "flipbtn";
     flip.title = "Close this position and enter the other side. Asks for the new risk level first.";
     flip.onclick = () => { flip.blur(); this.startFlip(); };   // blur: Enter must confirm, not click Flip again
     el.appendChild(flip);
-    for (const [label, a] of btns) {
+    for (const [label, key, a] of btns) {
       const b = document.createElement("button");
-      b.textContent = label;
+      b.innerHTML = `${label} <kbd>${key}</kbd>`;
       if (a.kind === "panic") b.className = "danger";
       b.onclick = () => {
         b.blur();     // so Enter/Space later can't press this button again
@@ -725,9 +951,9 @@ class App {
       el.appendChild(b);
     }
     const ack = document.createElement("button");
-    ack.textContent = "Seen guard alert: unblock entries";
+    ack.innerHTML = "Seen guard alert: unblock entries <kbd>Ctrl+G</kbd>";
+    ack.onclick = () => { ack.blur(); this.send("guard_ack"); };
     ack.title = "Acknowledge the Position Guard alert. Entries unblock only if the broker and the app now agree.";
-    ack.onclick = () => this.send("guard_ack");
     el.appendChild(ack);
   }
 }
@@ -740,27 +966,28 @@ const KEYS: Record<string, KeyDef> = {
   Esc: { kind: "cancel", acts: [["Cancel", "Esc", { kind: "escape" }]] },
   F12: { kind: "nav", acts: [["Hide", "F12", { kind: "help" }]] },
   "`": { kind: "nav", acts: [["Ticker", "`", { kind: "ticker_box" }]] },
-  "1": { kind: "stop", acts: [["Stop 1R", "1", { kind: "stop", which: "1R" }], ["Tgt 1R", "^1", { kind: "target", r: 1 }]] },
-  "2": { kind: "stop", acts: [["Stop 2R", "2", { kind: "stop", which: "2R" }], ["Tgt 2R", "^2", { kind: "target", r: 2 }]] },
-  "3": { kind: "stop", acts: [["Stop 3R", "3", { kind: "stop", which: "3R" }], ["Tgt 3R", "^3", { kind: "target", r: 3 }]] },
+  "1": { kind: "stop", acts: [["Stop 1R", "1", { kind: "stop", which: "1R" }], ["Tgt 1R", "Ctrl+1", { kind: "target", r: 1 }]] },
+  "2": { kind: "stop", acts: [["Stop 2R", "2", { kind: "stop", which: "2R" }], ["Tgt 2R", "Ctrl+2", { kind: "target", r: 2 }]] },
+  "3": { kind: "stop", acts: [["Stop 3R", "3", { kind: "stop", which: "3R" }], ["Tgt 3R", "Ctrl+3", { kind: "target", r: 3 }]] },
+  "5": { kind: "stop", acts: [["Tgt 5R", "Ctrl+5", { kind: "target", r: 5 as any }]] },
   Q: { kind: "level", acts: [["Risk HOD", "Q", lvl("Q")]] },
   W: { kind: "level", acts: [["Risk PMH", "W", lvl("W")]] },
-  E: { kind: "level", acts: [["Risk 1m H", "E", lvl("E")], ["Risk now H", "⇧E", lvl("EN")]] },
-  R: { kind: "exit", acts: [["Sell ½", "R", { kind: "exit_partial", fraction: 0.5 }], ["Sell ¼", "⇧R", { kind: "exit_partial", fraction: 0.25 }], ["Close", "A+R", { kind: "exit_full" }]] },
+  E: { kind: "level", acts: [["Risk 1m H", "E", lvl("E")], ["Risk now H", "Shift+E", lvl("EN")]] },
+  R: { kind: "exit", acts: [["Sell ½", "R", { kind: "exit_partial", fraction: 0.5 }], ["Sell ¼", "Shift+R", { kind: "exit_partial", fraction: 0.25 }], ["Close", "A+R", { kind: "exit_full" }]] },
   T: { kind: "none", acts: [] },
   A: { kind: "mod", acts: [] },
-  S: { kind: "entry", acts: [["Short", "A+S", { kind: "enter", side: "short", big: false }], ["Big short", "⇧S", { kind: "enter", side: "short", big: true }]] },
+  S: { kind: "entry", acts: [["Short", "A+S", { kind: "enter", side: "short", big: false }], ["Big short", "Shift+S", { kind: "enter", side: "short", big: true }]] },
   D: { kind: "none", acts: [] },
-  F: { kind: "entry", acts: [["Long", "A+F", { kind: "enter", side: "long", big: false }], ["Big long", "⇧F", { kind: "enter", side: "long", big: true }]] },
-  G: { kind: "stop", acts: [["Slide stop", "G", { kind: "stop", which: "slide" }]] },
+  F: { kind: "entry", acts: [["Long", "A+F", { kind: "enter", side: "long", big: false }], ["Big long", "Shift+F", { kind: "enter", side: "long", big: true }], ["Flip", "Ctrl+F", { kind: "flip" }]] },
+  G: { kind: "stop", acts: [["Slide stop", "G", { kind: "stop", which: "slide" }], ["Guard OK", "Ctrl+G", { kind: "guard_ack" }]] },
   Z: { kind: "level", acts: [["Risk LOD", "Z", lvl("Z")]] },
-  X: { kind: "level", acts: [["Risk PML", "X", lvl("X")], ["PANIC", "^X", { kind: "panic", all: false }]] },
-  C: { kind: "level", acts: [["Risk 1m L", "C", lvl("C")], ["Risk now L", "⇧C", lvl("CN")]] },
-  V: { kind: "stop", acts: [["Tgt size", "V", { kind: "target_size" }], ["No 5R exit", "⇧V", { kind: "auto_exit" }]] },
+  X: { kind: "level", acts: [["Risk PML", "X", lvl("X")], ["PANIC", "Ctrl+X", { kind: "panic", all: false }]] },
+  C: { kind: "level", acts: [["Risk 1m L", "C", lvl("C")], ["Risk now L", "Shift+C", lvl("CN")]] },
+  V: { kind: "stop", acts: [["Tgt size", "V", { kind: "target_size" }], ["No 5R exit", "Shift+V", { kind: "auto_exit" }]] },
   B: { kind: "stop", acts: [["Stop BE", "B", { kind: "stop", which: "BE" }]] },
 };
 const ROWS: string[][] = [
-  ["Esc", "F12", "`", "1", "2", "3"],
+  ["Esc", "`", "1", "2", "3", "5"],
   ["Tab", "Q", "W", "E", "R", "T"],
   ["Caps", "A", "S", "D", "F", "G"],
   ["Shift", "Z", "X", "C", "V", "B"],
@@ -774,12 +1001,20 @@ function keyboardMap(): string {
     const btns = d.acts.map(([label, hint, a]) => {
       KEY_ACTIONS.push(a);
       const danger = a.kind === "panic" ? " danger" : "";
-      return `<button class="kbtn${danger}" data-ka="${KEY_ACTIONS.length - 1}" title="${label} (${hint})">${label}${/[⇧^]|A\+/.test(hint) && !["EN", "CN"].includes((a as any).key) && a.kind !== "auto_exit" ? `<i>${hint.replace(/[A-Z0-9]$/, "")}</i>` : ""}</button>`;
+      return `<button class="kbtn${danger}" data-ka="${KEY_ACTIONS.length - 1}" title="${label} (${hint})">${label}<i>${hint}</i></button>`;
     }).join("");
     const note = k === "A" ? `<span>hold + S/F/R</span>` : "";
     return `<div class="key ${d.kind}"><b>${k}</b>${btns}${note}</div>`;
   }).join("")}</div>`).join("");
-  return `<div class="kbhead"><b>Hotkeys</b> <span class="muted">click or press · ⇧ Shift · ^ Ctrl · A+ hold A · right-click chart to draw/measure</span></div>${rows}`;
+  return `<div class="kbhead"><b>Hotkeys</b> <span class="muted">click or press · A+ = hold A · F12 hides · right-click chart: draw / measure</span></div>${rows}`;
+}
+
+function mergeBar(arr: Bar[], b: Bar | null) {
+  if (!b) return;
+  const last = arr[arr.length - 1];
+  if (last && b.time < last.time) return;
+  if (last && b.time === last.time) arr[arr.length - 1] = b;
+  else arr.push(b);
 }
 
 function fmtSize(x: number) {

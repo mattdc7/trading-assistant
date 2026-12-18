@@ -42,12 +42,13 @@ def resolve_risk_level(side: Side, q: Quote, trader_level: Decimal | None,
     pct = D(cfg.sizing.auto_stop_near_extreme_pct)
     price = touch(side, q)
     auto = None
+    md = min_stop_distance(q, cfg)
     if side is Side.SHORT and ref_high:
         if price <= ref_high and (ref_high - price) / ref_high <= pct:
-            auto = ref_high + cushion(q, cfg)
+            auto = max(ref_high + cushion(q, cfg), price + md)     # at a fresh high: still a usable stop
     if side is Side.LONG and ref_low:
         if price >= ref_low and (price - ref_low) / ref_low <= pct:
-            auto = ref_low - cushion(q, cfg)
+            auto = min(ref_low - cushion(q, cfg), price - md)
     if trader_level is None:
         if auto is None:
             return Rejection("no risk level set, and price is not near the reference high/low")

@@ -14,17 +14,20 @@ Run `python -m verification.v00_connect` first.
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import logging
 from decimal import Decimal
 
 from ib_async import IB, LimitOrder, ScannerSubscription, Stock, StopLimitOrder
 from ib_async import Order as IBOrder
 
+from ..sessions import ET
 from ..models import ZERO, Action, BrokerOrder, D, Fill, OrderSpec, OrderStatus, OrderType, Quote, TIF
 from .base import (AccountSnapshot, BrokerAdapter, BrokerPosition, CommissionEvent, ConnectionEvent, FillEvent, OrderError,
                    OrderUpdate, QuoteEvent, TradeEvent, HaltEvent)
 
 log = logging.getLogger(__name__)
+
 
 
 class NotPaperAccount(RuntimeError):
@@ -108,6 +111,7 @@ class IBKRPaperAdapter(BrokerAdapter):
         self._trades: dict[int, object] = {}             # orderId -> ib_async Trade
         self._last_request: dict[int, str] = {}
         self._halted: dict = {}
+        self._depth: dict[str, object] = {}
         self._tickers: dict[str, object] = {}
         self._contracts: dict[str, Stock] = {}
         self._account = ""
@@ -171,6 +175,49 @@ class IBKRPaperAdapter(BrokerAdapter):
         if tick_by_tick and symbol not in self._tbt:
             self.ib.reqTickByTickData(c, "AllLast")       # [VERIFY] slot limit for this account
             self._tbt.add(symbol)
+
+    # ---------------------------------------------------------- Level 2 and history
+    def subscribe_depth(self, symbol: str) -> None:
+        """SMART depth (all exchanges you subscribe to). Needs depth subscriptions, e.g. NASDAQ
+        TotalView-OpenView + its EDS add-on for API use. IBKR allows 3 depth requests at a time on a
+        small account, so only the focused ticker gets one."""
+        if symbol in self._depth:
+            return
+        for old in list(self._depth):
+            self.unsubscribe_depth(old)
+        try:
+            self._depth[symbol] = self.ib.reqMktDepth(self.contract(symbol), numRows=10, isSmartDepth=True)
+        except Exception:  # noqa: BLE001 - no subscription: the panel says so
+            log.exception("market depth request failed")
+
+    def unsubscribe_depth(self, symbol: str) -> None:
+        if symbol in self._depth:
+            try:
+                self.ib.cancelMktDepth(self.contract(symbol), isSmartDepth=True)
+            except Exception:  # noqa: BLE001
+                pass
+            del self._depth[symbol]
+
+    def depth(self, symbol: str):
+        t = self._depth.get(symbol)
+        if t is None:
+            return None
+        bids = [(D(l.price), int(l.size), l.marketMaker) for l in (t.domBids or [])]
+        asks = [(D(l.price), int(l.size), l.marketMaker) for l in (t.domAsks or [])]
+        return (bids, asks) if bids or asks else None
+
+    async def daily_history(self, symbol: str) -> list[dict]:
+        bars = await self.ib.reqHistoricalDataAsync(self.contract(symbol), endDateTime="", durationStr="1 Y",
+                                                    barSizeSetting="1 day", whatToShow="TRADES", useRTH=True)
+        out = []
+        today = dt.datetime.now(ET).date()
+        for b in bars or []:
+            d = b.date if isinstance(b.date, dt.date) else dt.date.fromisoformat(str(b.date)[:10])
+            if d >= today:
+                continue
+            t = int(dt.datetime(d.year, d.month, d.day, tzinfo=ET).timestamp())
+            out.append({"time": t, "open": b.open, "high": b.high, "low": b.low, "close": b.close, "volume": int(b.volume)})
+        return out
 
     def unsubscribe(self, symbol: str) -> None:
         if symbol in self._tickers and symbol not in self._tbt:

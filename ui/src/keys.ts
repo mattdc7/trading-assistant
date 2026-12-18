@@ -11,7 +11,9 @@ export type Action =
   | { kind: "level_key"; key: "Q" | "W" | "E" | "Z" | "X" | "C" | "EN" | "CN" }   // EN/CN: current 1-min candle
   | { kind: "auto_exit" }
   | { kind: "stop"; which: "BE" | "1R" | "2R" | "3R" | "slide" }
-  | { kind: "target"; r: 1 | 2 | 3 }
+  | { kind: "target"; r: 1 | 2 | 3 | 5 }
+  | { kind: "flip" }
+  | { kind: "guard_ack" }
   | { kind: "target_size" }
   | { kind: "escape" }
   | { kind: "panic"; all: boolean }
@@ -72,6 +74,9 @@ export class KeyRouter {
     if (code === "Escape") return { kind: "escape" };
     if (ct && code === "KeyX") return { kind: "panic", all: sh };
     if (ct && R_OF[code]) return { kind: "target", r: Number(code.slice(-1)) as 1 | 2 | 3 };
+    if (ct && code === "Digit5") return { kind: "target", r: 5 };
+    if (ct && code === "KeyF") return { kind: "flip" };          // starts a flip: you still pick the level and press Enter
+    if (ct && code === "KeyG") return { kind: "guard_ack" };
     if (ct) return null;
     // entries: two keys
     if (code === "KeyS" && (sh || a)) return { kind: "enter", side: "short", big: sh && !a };

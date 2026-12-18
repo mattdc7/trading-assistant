@@ -11,8 +11,22 @@
   .banner { padding: 6px 12px; font-weight: 600; }
   .banner.critical { background: #5c1a1a; color: #ffd6d6; }
   .hidden { display: none !important; }
-  main { flex: 1; display: grid; grid-template-columns: 1fr 1fr 430px; gap: 6px; padding: 6px; min-height: 0; }
-  .panel { border: 2px solid #2f81f7; border-radius: 6px; overflow: hidden; min-height: 0; position: relative; }
+  main { flex: 1; display: grid; grid-template-columns: 1fr 1fr 190px 430px; gap: 6px; padding: 6px; min-height: 0; }
+  .panel { border: 2px solid #2f81f7; border-radius: 6px; overflow: hidden; min-height: 0; position: relative; display: flex; flex-direction: column; }
+  .tabs { display: flex; gap: 2px; padding: 2px 4px; background: #11161c; flex: none; }
+  .tabs button { padding: 1px 10px; font-size: 12px; background: transparent; border-color: transparent; color: #8b949e; }
+  .tabs button.on { background: #1d2f4f; border-color: #2f81f7; color: #e6edf3; }
+  .chart { flex: 1; min-height: 0; position: relative; }
+  .book { display: flex; flex-direction: column; min-height: 0; overflow: hidden; background: #11161c; border-radius: 6px; padding: 4px 6px; font: 11.5px/1.35 ui-monospace, Consolas, monospace; }
+  #l2 { flex: none; } #tape { flex: 1; overflow: hidden; }
+  .l2head, .l2row, .tp { display: grid; grid-template-columns: 1fr 0.8fr 1fr; gap: 4px; position: relative; }
+  .l2head { color: #7d8590; font-size: 10.5px; }
+  .l2row i { position: absolute; top: 1px; bottom: 1px; right: 0; opacity: .18; z-index: 0; } .l2row span { position: relative; z-index: 1; }
+  .l2row.ask { color: #ff8a80; } .l2row.ask i { background: #ef5350; }
+  .l2row.bid { color: #69f0ae; } .l2row.bid i { background: #26a69a; }
+  .l2spread { text-align: center; color: #e3b341; border-top: 1px solid #2b333c; border-bottom: 1px solid #2b333c; margin: 1px 0; }
+  .l2none { font-family: system-ui, sans-serif; font-size: 12px; padding: 6px 0; }
+  .tp.buy { color: #69f0ae; } .tp.sell { color: #ff8a80; } .tp.mid { color: #c9d1d9; }
   .side { display: flex; flex-direction: column; gap: 5px; min-height: 0; overflow: hidden; }
   #log { flex: 1 1 0; min-height: 60px; overflow: hidden; background: #11161c; border-radius: 6px; padding: 4px 8px; font-size: 11.5px; }
   .loghead { color: #7d8590; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; margin-top: 2px; }
@@ -50,7 +64,7 @@
   .kbtn { width: 100%; padding: 1px 1px; font-size: 10px; font-weight: 600; line-height: 1.2; color: #e6edf3; background: rgba(255,255,255,.08);
     border-color: rgba(255,255,255,.2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .kbtn:hover { background: rgba(255,255,255,.2); }
-  .kbtn i { font-style: normal; font-weight: 400; font-size: 8px; color: #c0c8d0; margin-left: 2px; }
+  .kbtn i { display: block; font-style: normal; font-weight: 400; font-size: 8.5px; line-height: 1; color: #c0c8d0; }
   .kbtn.danger { background: #8e1519; border-color: #da3633; color: #fff; }
   .key.entry { background: #0f3d2e; border-color: #1f7a55; } .key.exit { background: #4a1f1f; border-color: #8e3a3a; }
   .key.stop { background: #1d2f4f; border-color: #3a5d99; } .key.level { background: #3d3214; border-color: #8a6d1f; }
@@ -66,7 +80,7 @@
   .sharesbox.long { border-color: #1f7a55; } .sharesbox.long .n { color: #26a69a; }
   .sharesbox.short { border-color: #8e3a3a; } .sharesbox.short .n { color: #ef5350; }
   .sharesbox.blocked .n { color: #7d8590; } .sharesbox.blocked .why { color: #e3b341; }
-  kbd { background: #30363d; border-radius: 3px; padding: 1px 5px; }
+  kbd { background: #30363d; border-radius: 3px; padding: 0 4px; font-size: 10.5px; color: #c9d1d9; }
   #toasts { position: fixed; bottom: 50px; left: 12px; display: flex; flex-direction: column; gap: 6px; z-index: 11; }
   .toast { background: #161b22; border: 1px solid #30363d; border-radius: 6px; padding: 6px 10px; max-width: 420px; }
   .toast.warn { border-color: #e3b341; } .toast.critical { border-color: #ff7b72; }
@@ -85,7 +99,9 @@
   .ctxmenu button:hover { background: #21262d; }
   .measure { position: absolute; z-index: 4; pointer-events: none; border: 1px dashed; }
   .measure.up { border-color: #26a69a; background: rgba(38,166,154,.12); } .measure.down { border-color: #ef5350; background: rgba(239,83,80,.12); }
-  .measure span { position: absolute; left: 100%; top: -2px; margin-left: 6px; white-space: nowrap; background: #161b22; border: 1px solid #30363d;
+  .measure .h { position: absolute; width: 9px; height: 9px; background: #e6edf3; border-radius: 2px; }
+  .measure .h.bl { left: -5px; bottom: -5px; } .measure .h.tr { right: -5px; top: -5px; }
+  .measure span { position: absolute; left: 0; bottom: 100%; margin-bottom: 4px; white-space: nowrap; background: #161b22; border: 1px solid #30363d;
     border-radius: 4px; padding: 2px 6px; font: 12px monospace; color: #e6edf3; }
 </style>
 </head>
@@ -93,8 +109,9 @@
   <div id="banner" class="banner hidden"></div>
   <div id="update" class="banner info hidden">A new version is on GitHub. It installs the next time you open the app (close it when you're flat).</div>
   <main>
-    <div class="panel" id="chart1m"></div>
-    <div class="panel" id="chart5s"></div>
+    <div class="panel"><div class="tabs" data-p="0"></div><div class="chart" id="chart1m"></div></div>
+    <div class="panel"><div class="tabs" data-p="1"></div><div class="chart" id="chart5s"></div></div>
+    <div class="book"><div class="loghead">Level 2</div><div id="l2"></div><div class="loghead">Time &amp; sales</div><div id="tape"></div></div>
     <div class="side"><div id="hud">Connecting to engine…</div><div id="movers"></div>
       <div id="log"><div class="loghead">Trades</div><div id="trades"></div><div class="loghead">Alerts</div><div id="alerts"></div></div>
       <div id="help"></div></div>
