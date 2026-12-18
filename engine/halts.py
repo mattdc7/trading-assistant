@@ -5,8 +5,12 @@ Regular hours (9:30-16:00 ET), per the LULD Plan (Amendment 18 doubling rules):
     Tier 1 (S&P 500 / Russell 1000 / Tier 1 ETPs): >$3.00: 5%, $0.75-$3.00: 20%, <$0.75: lesser of $0.15 or 75%
     Tier 2 (everything else):                     >$3.00: 10%, $0.75-$3.00: 20%, <$0.75: lesser of $0.15 or 75%
 - Doubled 15:35-16:00, except Tier 2 above $3.00. No doubling at the open.
-- Reference price: mean of trades over the last 5 minutes; it only moves when the new mean is >= 1% away.
-  The first reference of the day is the prior close (used until a 5-minute mean exists).
+- Reference price: mean of trades over the last 5 minutes; it only moves when the new mean is >= 1% away,
+  and a reference stands for at least 30 s. The first reference of the day is the opening price (the app
+  uses the first regular-hours trade); before the open the bands are shown from the prior close.
+- Trades cannot print outside the bands. Limit state: the best bid sits at the upper band, or the best
+  offer at the lower band. If it lasts 15 s the primary listing exchange pauses trading for 5 minutes and
+  reopens with an auction. The broker's halt status (IBKR tick 49) is what the app trusts in Paper.
 - Bands = reference +/- percentage, rounded to the cent.
 - Limit state at a band for 15 s -> 5-minute pause.
 
@@ -76,6 +80,7 @@ class LuldTracker:
         self.ref: Decimal | None = None
         self.window: deque = deque()     # (ts, price)
         self.window_sum = ZERO
+        self.ref_ts = 0.0
         self.day: dt.date | None = None
         self.overnight_ref_consolidated: Decimal | None = None
         self.last_regular_close: Decimal | None = None    # last 9:30-16:00 trade (stand-in for the official close)
@@ -102,9 +107,18 @@ class LuldTracker:
             self.window_sum -= self.window.popleft()[1]
         mean = self.window_sum / len(self.window)
         if self.ref is None:
-            self.ref = self.prev_close if self.prev_close else mean
-        if abs(mean - self.ref) / self.ref >= D(self.cfg.halts.reference_move_pct):
-            self.ref = mean
+            self.ref, self.ref_ts = price, ts                  # opening price
+            return
+        hold = float(self.cfg.halts.get("reference_min_hold_s", 30))
+        if ts - self.ref_ts >= hold and abs(mean - self.ref) / self.ref >= D(self.cfg.halts.reference_move_pct):
+            self.ref, self.ref_ts = mean, ts
+
+    def reopen(self, ts: float, price: Decimal) -> None:
+        """After a trading pause the bands restart from the reopening price."""
+        self.window.clear()
+        self.window.append((ts, D(price)))
+        self.window_sum = D(price)
+        self.ref, self.ref_ts = D(price), ts
 
     def bands(self, et: dt.datetime) -> Bands | None:
         if self.prev_close is None:

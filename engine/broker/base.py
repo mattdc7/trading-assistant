@@ -32,6 +32,13 @@ class OrderError:
 
 
 @dataclass
+class HaltEvent:
+    symbol: str
+    halted: bool
+    reason: str = ""
+
+
+@dataclass
 class CommissionEvent:
     symbol: str
     amount: Decimal

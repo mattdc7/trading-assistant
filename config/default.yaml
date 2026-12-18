@@ -16,6 +16,14 @@ broker:
     buying_power: 8000.00
     net_liq_previous_close: 2000.00
 
+account:
+  # Trader 2026-12-18: the paper account holds $250k, but the app trades it as a $2,000 account.
+  # The virtual balance starts here, then moves with every closed trade (wins and losses) and every
+  # commission/fee. Sizing, limits and buying power use it instead of the broker's balance.
+  virtual: true
+  virtual_start: 2000.00
+  buying_power_mult: 1.0          # 1.0 = no borrowing: at most the virtual balance in stock at a time
+
 risk:
   starting_sizing_balance: 2000.00
   floor_balance: 2000.00          # below this, sizing balance follows the actual balance
@@ -38,6 +46,9 @@ sizing:
   min_stop_distance: 0.03         # PLACEHOLDER: max(0.03, 2 x spread)
   min_stop_spread_mult: 2
   auto_stop_near_extreme_pct: 0.10  # SPEC §5.1a
+  # Trader 2026-12-18: stops set from a level (Q/W/E/Z/X/C, Ctrl+click, the auto level) sit beyond it by
+  # the spread, so a touch of the level itself doesn't stop you out. Never less than this:
+  level_cushion_min: 0.02
 
 stops:
   limit_spread_mult: 2            # stop-limit limit = 2 x spread beyond the stop
@@ -76,6 +87,9 @@ halts:                            # LULD (confirmed with the trader 2026-12-16);
   overnight_min_under_1: 1.00
   tier1_symbols: []               # S&P 500 / Russell 1000 / Tier 1 ETPs; everything else is Tier 2
   warn_doubling_at: "15:35"
+  reference_min_hold_s: 30        # a new reference price stands at least 30 s (LULD Plan)
+  limit_state_pause_s: 15         # at a band this long -> 5-minute trading pause
+  pause_s: 300
 
 keys:
   debounce_ms: 150                # PLACEHOLDER
@@ -102,6 +116,11 @@ ops:
   min_system_drive_free_pct: 0.20
 
 demo:
+  halt_pause_s: 300               # the demo pauses like the exchange: 5 minutes
+  commission_per_share: 0.005     # IBKR Pro Fixed: $0.005/share, min $1.00, max 1% of trade value
+  commission_min: 1.00
+  commission_max_pct: 0.01
+  finra_taf_per_share: 0.000166   # charged on sells
   ticker: DEMO
   start_price: 4.00
   seed: 7

@@ -19,7 +19,7 @@ from decimal import Decimal
 
 from ..models import ZERO, Action, BrokerOrder, D, Fill, OrderSpec, OrderStatus, OrderType, Quote, TIF
 from .base import (AccountSnapshot, BrokerAdapter, BrokerPosition, ConnectionEvent, FillEvent,
-                   OrderError, OrderUpdate, QuoteEvent, TradeEvent)
+                   HaltEvent, OrderError, OrderUpdate, QuoteEvent, TradeEvent)
 
 
 @dataclass
@@ -56,6 +56,8 @@ class SimBroker(BrokerAdapter):
         self.trigger_count = trigger_count if trigger_count is not None else (
             int(cfg.broker.sim.stop_trigger_count) if cfg is not None else 2)
         self.commission = D(commission_per_order)
+        self.commission_model = None                 # optional (action, qty, price) -> Decimal
+        self.halted: set[str] = set()                # nothing executes in a halted symbol
         self.fill_log: list[Fill] = []
         self.min_qty_seen: dict[str, int] = {}       # for invariant tests: lowest position reached
         self.max_qty_seen: dict[str, int] = {}
@@ -194,6 +196,12 @@ class SimBroker(BrokerAdapter):
                 self._check_trigger(so, q)
                 self._match(so)
 
+    def set_halted(self, symbol: str, halted: bool, reason: str = "") -> None:
+        if halted == (symbol in self.halted):
+            return
+        (self.halted.add if halted else self.halted.discard)(symbol)
+        self._emit(HaltEvent(symbol, halted, reason))
+
     def print_trade(self, symbol: str, price, size: int, ts: float | None = None) -> None:
         if ts is not None:
             self.now = ts
@@ -201,7 +209,7 @@ class SimBroker(BrokerAdapter):
 
     def _check_trigger(self, so: _SimOrder, q: Quote) -> None:
         s = so.order.spec
-        if s.order_type is not OrderType.STP_LMT or so.triggered:
+        if s.order_type is not OrderType.STP_LMT or so.triggered or s.symbol in self.halted:
             return
         through = (q.bid <= s.stop) if s.action is Action.SELL else (q.ask >= s.stop)
         so.through_count = so.through_count + 1 if through else 0
@@ -213,6 +221,8 @@ class SimBroker(BrokerAdapter):
     def _match(self, so: _SimOrder) -> None:
         o = so.order
         if not o.status.live or o.status is OrderStatus.PENDING_SUBMIT:
+            return
+        if o.spec.symbol in self.halted:
             return
         if o.spec.order_type is OrderType.STP_LMT and not so.triggered:
             q = self.quotes.get(o.spec.symbol)
@@ -253,7 +263,8 @@ class SimBroker(BrokerAdapter):
             p.avg = ZERO
         self.min_qty_seen[sym] = min(self.min_qty_seen.get(sym, 0), new)
         self.max_qty_seen[sym] = max(self.max_qty_seen.get(sym, 0), new)
-        f = Fill(o.order_id, sym, o.spec.action, qty, px, self.now, self.commission)
+        fee = self.commission_model(o.spec.action, qty, px) if self.commission_model else self.commission
+        f = Fill(o.order_id, sym, o.spec.action, qty, px, self.now, fee)
         self.fill_log.append(f)
         self._emit(FillEvent(f))
         self._emit(OrderUpdate(copy.deepcopy(o)))

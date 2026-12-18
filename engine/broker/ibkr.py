@@ -22,7 +22,7 @@ from ib_async import Order as IBOrder
 
 from ..models import ZERO, Action, BrokerOrder, D, Fill, OrderSpec, OrderStatus, OrderType, Quote, TIF
 from .base import (AccountSnapshot, BrokerAdapter, BrokerPosition, CommissionEvent, ConnectionEvent, FillEvent, OrderError,
-                   OrderUpdate, QuoteEvent, TradeEvent)
+                   OrderUpdate, QuoteEvent, TradeEvent, HaltEvent)
 
 log = logging.getLogger(__name__)
 
@@ -107,6 +107,7 @@ class IBKRPaperAdapter(BrokerAdapter):
         self._listener = None
         self._trades: dict[int, object] = {}             # orderId -> ib_async Trade
         self._last_request: dict[int, str] = {}
+        self._halted: dict = {}
         self._tickers: dict[str, object] = {}
         self._contracts: dict[str, Stock] = {}
         self._account = ""
@@ -196,6 +197,12 @@ class IBKRPaperAdapter(BrokerAdapter):
     def _on_tickers(self, tickers) -> None:
         for t in tickers:
             sym = t.contract.symbol
+            h = getattr(t, "halted", None)                 # tick 49: 0 = trading, 1 = halted, 2 = volatility pause
+            if h is not None and h == h and h >= 0:
+                halted = h > 0
+                if self._halted.get(sym) != halted:
+                    self._halted[sym] = halted
+                    self._emit(HaltEvent(sym, halted, "LULD volatility pause" if h == 2 else "halted" if halted else ""))
             if t.bid and t.ask and t.bid > 0 and t.ask > 0:
                 self._emit(QuoteEvent(sym, Quote(D(t.bid), D(t.ask), t.time.timestamp() if t.time else 0.0)))
             if sym in self._tbt:

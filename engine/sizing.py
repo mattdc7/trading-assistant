@@ -20,6 +20,17 @@ def min_stop_distance(q: Quote, cfg) -> Decimal:
     return max(D(cfg.sizing.min_stop_distance), D(cfg.sizing.min_stop_spread_mult) * q.spread)
 
 
+def cushion(q: Quote, cfg) -> Decimal:
+    """How far beyond a level a stop goes: the spread, never under the configured minimum."""
+    return max(q.spread, D(cfg.sizing.get("level_cushion_min", "0.02")))
+
+
+def cushioned(level: Decimal, price: Decimal, q: Quote, cfg) -> Decimal:
+    """A level below price (a long's stop) moves down by the cushion; above price (a short's) moves up."""
+    level = D(level)
+    return level - cushion(q, cfg) if level < price else level + cushion(q, cfg)
+
+
 def touch(side: Side, q: Quote) -> Decimal:
     """The price an entry on this side trades against: ask for a long, bid for a short."""
     return q.ask if side is Side.LONG else q.bid
@@ -33,20 +44,16 @@ def resolve_risk_level(side: Side, q: Quote, trader_level: Decimal | None,
     auto = None
     if side is Side.SHORT and ref_high:
         if price <= ref_high and (ref_high - price) / ref_high <= pct:
-            auto = ref_high
+            auto = ref_high + cushion(q, cfg)
     if side is Side.LONG and ref_low:
         if price >= ref_low and (price - ref_low) / ref_low <= pct:
-            auto = ref_low
+            auto = ref_low - cushion(q, cfg)
     if trader_level is None:
         if auto is None:
             return Rejection("no risk level set, and price is not near the reference high/low")
         return auto, True
-    trader_level = D(trader_level)
-    if auto is not None:
-        wider = trader_level > auto if side is Side.SHORT else trader_level < auto
-        if wider:
-            return auto, True       # the app uses the HOD/LOD level instead of a wider one
-    return trader_level, False
+    # Trader 2026-12-18: the auto level is only a starting point; a level the trader set or dragged wins.
+    return D(trader_level), False
 
 
 def r_lines(side: Side, entry: Decimal, level: Decimal) -> dict:

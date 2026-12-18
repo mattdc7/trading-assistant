@@ -52,8 +52,10 @@ def test_reference_is_5_minute_mean_and_moves_on_1_percent(cfg):
     assert t.ref == Dec("4.00")
     t.on_trade(s + 1, SessionClock.to_et(s + 1), Dec("4.06"))     # mean 4.03: < 1% away, no move
     assert t.ref == Dec("4.00")
-    t.on_trade(s + 2, SessionClock.to_et(s + 2), Dec("4.14"))     # mean 4.0667: >= 1%
-    assert t.ref == (Dec("4.00") + Dec("4.06") + Dec("4.14")) / 3
+    t.on_trade(s + 2, SessionClock.to_et(s + 2), Dec("4.14"))     # mean 4.0667: >= 1%, but < 30 s old
+    assert t.ref == Dec("4.00")
+    t.on_trade(s + 31, SessionClock.to_et(s + 31), Dec("4.12"))   # 30 s later: mean 4.08 moves it
+    assert t.ref == (Dec("4.00") + Dec("4.06") + Dec("4.14") + Dec("4.12")) / 4
     later = s + 400                                                # earlier prints fall out of the window
     t.on_trade(later, SessionClock.to_et(later), Dec("5.00"))
     assert t.ref == Dec("5.00")

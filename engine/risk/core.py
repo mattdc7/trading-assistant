@@ -83,6 +83,8 @@ class RiskState:
     attempts: dict = field(default_factory=dict)         # symbol -> int (journal only)
     costs: dict = field(default_factory=dict)            # symbol -> CostLine dict
     loss_log: list = field(default_factory=list)         # [ts, symbol, amount, source]
+    virtual_balance: str | None = None      # trader 2026-12-18: the paper account is traded as a $2,000 one
+    day_net: str = "0"                      # today's closed-trade results minus today's costs
 
 
 class RiskStore:
@@ -119,8 +121,16 @@ class RiskEngine:
             loaded = None
             self.healthy = False
         self.st = loaded or RiskState(sizing_balance=str(D(cfg.risk.starting_sizing_balance)))
+        if self.virtual and self.st.virtual_balance is None and self.healthy:
+            self.st.virtual_balance = str(D(cfg.account.virtual_start))
+            loaded = None
         if loaded is None and self.healthy:
             self._save()
+
+    @property
+    def virtual(self) -> bool:
+        acct = self.cfg.get("account") if hasattr(self.cfg, "get") else None
+        return bool(acct and acct.get("virtual"))
 
     # ------------------------------------------------------------ helpers
     def _save(self) -> None:
@@ -141,6 +151,7 @@ class RiskEngine:
             self.st.attempts = {}
             self.st.costs = {}
             self.st.loss_log = []
+            self.st.day_net = "0"
             self._save()
 
     # ------------------------------------------------------------ day start
@@ -148,6 +159,8 @@ class RiskEngine:
         """Set the sizing balance once per trading day from the previous close's net liquidation value."""
         self._roll(today)
         if self.st.balance_day != today.isoformat():
+            if self.virtual:
+                net_liq_prev_close = D(self.st.virtual_balance)      # never the broker's (paper) balance
             bal, reached = sizing_balance(D(net_liq_prev_close), self.st.reached_high, self.cfg)
             self.st.sizing_balance = str(bal)
             self.st.reached_high = reached
@@ -225,7 +238,11 @@ class RiskEngine:
         Only losses count; wins never offset losses (SPEC §3 Loss counters)."""
         self._roll(today)
         net_result = D(net_result)
+        self.st.day_net = str(D(self.st.day_net) + net_result)
+        if self.virtual:
+            self.st.virtual_balance = str(D(self.st.virtual_balance) + net_result)
         if net_result >= 0:
+            self._save()
             return
         loss = -net_result
         self.st.ticker_loss[symbol] = str(self.ticker_loss(symbol) + loss)
@@ -249,6 +266,11 @@ class RiskEngine:
             self.st.attempts[symbol] = self.st.attempts.get(symbol, 0) + entries   # journal only
         c.exits += exits
         self.st.costs[symbol] = asdict(c)
+        spent = D(commissions) + D(reg_fees) + D(borrow_fees)
+        if spent:
+            self.st.day_net = str(D(self.st.day_net) - spent)
+            if self.virtual:
+                self.st.virtual_balance = str(D(self.st.virtual_balance) - spent)
         self._save()
 
     def status(self, symbol: str | None = None) -> dict:
@@ -262,6 +284,9 @@ class RiskEngine:
             "daily_remaining": str(lim.daily_max_loss - self.daily_loss()),
             "daily_locked": self.st.daily_locked,
             "locked_tickers": list(self.st.locked_tickers),
+            "virtual": self.virtual,
+            "virtual_balance": self.st.virtual_balance,
+            "day_net": self.st.day_net,
         }
         if symbol:
             out["ticker_loss"] = str(self.ticker_loss(symbol))

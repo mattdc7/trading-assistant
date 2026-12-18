@@ -18,8 +18,8 @@ from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Callable
 
-from .broker.base import (BrokerAdapter, CommissionEvent, ConnectionEvent, FillEvent, OrderError, OrderUpdate, QuoteEvent,
-                          TradeEvent)
+from .broker.base import (BrokerAdapter, CommissionEvent, ConnectionEvent, FillEvent, HaltEvent, OrderError, OrderUpdate,
+                          QuoteEvent, TradeEvent)
 from .market.state import TickerState
 from .models import (ZERO, Action, Alert, D, EntryPreview, OrderSpec, OrderStatus, OrderType, Quote, Rejection,
                      Role, Side, TIF)
@@ -56,6 +56,10 @@ class Trade:
     no_auto_stop: bool = False          # adopted with no known level: the trader must set the stop
     closed: bool = False
     opened_ts: float = 0.0
+    costs: Decimal = ZERO               # commissions and fees charged to this trade
+    exit_qty: int = 0
+    exit_value: Decimal = ZERO          # sum of exit price x shares, for the average exit price
+    no_auto_target: bool = False        # trader turned the automatic 5R exit off for this trade
 
     def to_json(self) -> dict:
         d = asdict(self)
@@ -64,7 +68,8 @@ class Trade:
 
     @classmethod
     def from_json(cls, d: dict) -> "Trade":
-        dec = {"risk_level", "stop_price", "avg", "r", "realized", "target_r", "target_price", "target_size"}
+        dec = {"risk_level", "stop_price", "avg", "r", "realized", "target_r", "target_price", "target_size",
+               "costs", "exit_value"}
         kw = {k: (D(v) if k in dec and v is not None else v) for k, v in d.items()}
         kw["side"] = Side(kw["side"])
         return cls(**kw)
@@ -72,6 +77,8 @@ class Trade:
 
 @dataclass
 class TickerUI:
+    limit_since: float | None = None
+    limit_side: str | None = None
     trader_level: Decimal | None = None
     target_size: Decimal = Decimal(1)
     guard_block: str | None = None
@@ -137,6 +144,7 @@ class Engine:
         self.listeners: list[Callable[[str | None], None]] = []
         self._queue: list = []
         self._open_risk_sent: dict[str, Decimal] = {}
+        self.halted: dict[str, str] = {}             # symbol -> reason, from the broker's halt status
         self.pending_flip: dict[str, tuple] = {}     # symbol -> (new side, risk level, big)
         self.trade_hooks: list[Callable] = []       # (symbol, ts, price), e.g. the mover tracker
         self._depth = 0                     # >0 while handling an event or talking to the broker
@@ -214,6 +222,15 @@ class Engine:
             sym = ev.symbol
             self._m(sym).on_quote(ev.quote)
             self._on_quote(sym)
+            self._limit_state(sym)
+        elif isinstance(ev, HaltEvent):
+            sym = ev.symbol
+            if ev.halted:
+                self.halted[sym] = ev.reason or "halted"
+                self.alert("critical", sym, f"TRADING HALTED ({self.halted[sym]}): orders cannot execute until it reopens")
+            elif self.halted.pop(sym, None) is not None:
+                self.alert("info", sym, "trading resumed")
+                self._u(sym).limit_since = None
         elif isinstance(ev, TradeEvent):
             sym = ev.symbol
             self._m(sym).on_trade(ev.ts, ev.price, ev.size)
@@ -228,7 +245,9 @@ class Engine:
         elif isinstance(ev, OrderError):
             sym = self._on_error(ev)
         elif isinstance(ev, CommissionEvent):
-            self.risk.record_costs(ev.symbol, commissions=ev.amount)    # cost ledger only (SPEC §3)
+            self.risk.record_costs(ev.symbol, commissions=ev.amount)    # comes off the (virtual) balance
+            if ev.symbol in self.trades:
+                self.trades[ev.symbol].costs += D(ev.amount)
         elif isinstance(ev, ConnectionEvent):
             if ev.connected:
                 self.alert("info", None, "broker reconnected: reconciling before entries unlock")
@@ -299,6 +318,7 @@ class Engine:
         if tr is None:
             return
         self.risk.record_costs(sym, commissions=f.commission)
+        tr.costs += D(f.commission)
         if o.role is Role.ENTRY:
             tr.avg = (tr.avg * tr.held + f.price * f.qty) / (tr.held + f.qty)
             tr.held += f.qty
@@ -314,6 +334,8 @@ class Engine:
             qty = min(f.qty, tr.held)
             tr.realized += tr.side.sign * (f.price - tr.avg) * qty
             tr.held -= qty
+            tr.exit_qty += qty
+            tr.exit_value += f.price * qty
             self.risk.record_costs(sym, exits=1)
             self.store.log(f.ts, sym, "fill", {"role": o.role.value, "qty": f.qty, "px": str(f.price)})
             if f.qty > qty:
@@ -343,10 +365,18 @@ class Engine:
         self.risk.record_closed_trade(sym, tr.realized, self.today(), self.now())
         self._open_risk_sent[sym] = ZERO
         self.risk.set_open_risk(sym, ZERO)
+        exit_avg = (tr.exit_value / tr.exit_qty) if tr.exit_qty else None
+        net = tr.realized - tr.costs
         self.journal.append({"symbol": sym, "side": tr.side.value, "shares": tr.entry_filled,
-                             "avg": str(tr.avg), "risk_level": str(tr.risk_level), "r": str(tr.r),
-                             "realized": str(tr.realized), "reason": tr.exit_reason})
-        self.alert("info", sym, f"trade closed: {tr.realized:+.2f}")
+                             "avg": str(tr.avg), "exit_avg": None if exit_avg is None else str(exit_avg),
+                             "risk_level": str(tr.risk_level), "r": str(tr.r),
+                             "realized": str(tr.realized), "costs": str(tr.costs), "net": str(net),
+                             "reason": tr.exit_reason, "ts": self.now()})
+        ex = "—" if exit_avg is None else f"{exit_avg:.4f}".rstrip("0").rstrip(".")
+        if exit_avg is not None and len(ex.split(".")[-1]) < 2:
+            ex = f"{exit_avg:.2f}"
+        self.alert("info", sym, f"trade closed: {tr.side.value} {tr.entry_filled} in {tr.avg:.2f} out {ex} · "
+                                f"{tr.realized:+.2f} − costs {tr.costs:.2f} = net {net:+.2f}")
         if sym in self.pending_flip:
             self._finish_flip(sym)
 
@@ -477,8 +507,8 @@ class Engine:
         q = self.quote(sym)
         tr = self.trades.get(sym)
         led = self._l(sym)
-        if tr is None or q is None:
-            return
+        if tr is None or q is None or sym in self.halted:
+            return                                   # nothing executes in a halt: don't chase it
         # 6.4 escalation: a triggered stop or an exit that the market has run past gets re-priced.
         for o in led.exit_orders():
             if o.busy:
@@ -541,6 +571,8 @@ class Engine:
                     self.partial_exit(sym, size)
 
     def _set_default_target(self, tr: Trade) -> None:
+        if tr.no_auto_target:
+            return
         if tr.target_r is None and tr.target_price is None:
             tr.target_r = D(self.cfg.targets.default_r)
             tr.target_size = self._u(tr.symbol).target_size
@@ -556,6 +588,11 @@ class Engine:
         m = self._m(sym)
         u = self._u(sym)
         acct = self.broker.account()
+        bp = acct.buying_power
+        if self.cfg.get("account", {}).get("virtual"):
+            vb = self.risk.status().get("virtual_balance")
+            # trade the paper account as the virtual balance, never more than the broker allows
+            bp = None if vb is None or bp is None else min(D(bp), D(vb) * D(self.cfg.account.buying_power_mult))
         tr = self.trades.get(sym)
         add_to = None
         if tr is not None and tr.held > 0 and tr.side is side:
@@ -563,7 +600,7 @@ class Engine:
             big = tr.big                                 # an add uses that trade's risk amount
         return plan_entry(cfg=self.cfg, symbol=sym, side=side, big=big, quote=m.quote, add_to=add_to,
                           trader_level=u.trader_level, ref_high=m.reference_high, ref_low=m.reference_low,
-                          risk=self.risk, today=self.today(), buying_power=acct.buying_power,
+                          risk=self.risk, today=self.today(), buying_power=bp,
                           entry_pending=bool(self._l(sym).entry_orders()), guard_blocked=u.guard_block,
                           shortable_shares=self.broker.shortable_shares(sym) if side is Side.SHORT else None,
                           halt_bands=m.halt_bands(self.now()),
@@ -583,6 +620,8 @@ class Engine:
                 return Rejection("the position has no working stop to size an add against")
         if self.clock.session(self.now()) is Session.OVERNIGHT and not self.broker.overnight_eligible(sym):
             return Rejection("overnight: this ticker is not eligible for IBKR overnight trading")
+        if sym in self.halted:
+            return Rejection(f"trading is halted ({self.halted[sym]})")
         p = self.preview(sym, side, big)
         if isinstance(p, Rejection):
             self.alert("warn", sym, f"{'add' if tr else 'entry'} blocked: {p.reason}")
@@ -733,10 +772,27 @@ class Engine:
             return self.move_stop(sym, tr.stop_price + tr.side.sign * D(self.cfg.stops.slide_step_r) * tr.r)
         return "unknown"
 
+    def toggle_auto_exit(self, sym: str) -> str:
+        """Shift+V: turn the automatic target exit off for this trade (or back on)."""
+        tr = self.trades.get(sym)
+        if tr is None:
+            return "no position"
+        tr.no_auto_target = not tr.no_auto_target
+        if tr.no_auto_target:
+            tr.target_r = tr.target_price = None
+            msg = "auto exit OFF for this trade: no target, the stop still protects you"
+        else:
+            self._set_default_target(tr)
+            msg = f"auto exit ON: target {tr.target_price}"
+        self._save(tr)
+        self._notify(sym)
+        return msg
+
     def set_target(self, sym: str, r_mult=None, price=None) -> None:
         tr = self.trades.get(sym)
         if tr is None:
             return
+        tr.no_auto_target = False                    # setting a target by hand turns exits back on
         if r_mult is not None:
             tr.target_r = D(r_mult)
             tr.target_price = tr.avg + tr.side.sign * tr.target_r * tr.r
@@ -955,6 +1011,24 @@ class Engine:
         self.alert("info", None, "reconciled with broker: entries allowed")
         self._notify(None)
 
+    def _limit_state(self, sym: str) -> None:
+        """LULD limit state: bid at the upper band or offer at the lower band. 15 s of it -> exchange pause."""
+        m, u = self._m(sym), self._u(sym)
+        q, hb = m.quote, m.halt_bands(self.now())
+        side = None
+        if q is not None and hb is not None and hb.kind == "regular":
+            if q.bid >= hb.upper:
+                side = "up"
+            elif q.ask <= hb.lower:
+                side = "down"
+        if side is None:
+            u.limit_since = None
+            u.limit_side = None
+        elif u.limit_side != side:
+            u.limit_side, u.limit_since = side, self.now()
+            self.alert("warn", sym, f"LIMIT {side.upper()} at the {'upper' if side == 'up' else 'lower'} halt band: "
+                                    f"a 5-minute pause follows if it holds {self.cfg.halts.get('limit_state_pause_s', 15)} s")
+
     # ------------------------------------------------------------------ UI snapshot
     def snapshot(self, sym: str) -> dict:
         m = self._m(sym)
@@ -971,6 +1045,10 @@ class Engine:
                "trader_level": f(u.trader_level), "target_size": float(u.target_size),
                "guard_block": u.guard_block, "risk": st, "position": None,
                "flip_pending": sym in self.pending_flip,
+               "halted": self.halted.get(sym),
+               "limit_state": None if not u.limit_side else {"side": u.limit_side,
+                                                             "secs": round(self.now() - (u.limit_since or self.now()))},
+               "trades": self.journal[-8:],
                "orders": [{"id": o.order_id, "role": o.role.value, "origin": o.origin, "qty": o.remaining,
                            "stop": f(o.spec.stop), "limit": f(o.spec.limit), "status": o.status.value,
                            "busy": o.busy} for o in led.orders.values() if o.live]}
@@ -983,7 +1061,8 @@ class Engine:
                 "side": tr.side.value, "held": tr.held, "avg": f(tr.avg), "risk_level": f(tr.risk_level),
                 "stop": f(tr.stop_price), "r": f(tr.r), "realized": f(tr.realized), "unrealized": f(unreal),
                 "open_r": f(open_r), "target": f(tr.target_price), "target_size": float(tr.target_size),
-                "exit_all": tr.exit_all,
+                "exit_all": tr.exit_all, "costs": f(tr.costs), "no_auto_target": tr.no_auto_target,
+                "entry_filled": tr.entry_filled,
                 "r_lines": {f"{k}R": f(tr.avg + tr.side.sign * k * tr.r) for k in (1, 2, 3)} if tr.r else {},
             }
         sides = (Side.LONG, Side.SHORT) if not tr else (tr.side,)

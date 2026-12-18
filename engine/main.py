@@ -19,28 +19,69 @@ import websockets
 
 from .app import Engine, EngineStore
 from .config import load_config
-from .models import EntryPreview, Rejection, Side
+from .models import Action, D, EntryPreview, Rejection, Side
+from .sizing import cushion, cushioned
 
 log = logging.getLogger("engine")
 WS_PORT = 8766
 
 
 # ------------------------------------------------------------------ demo price feed
-async def demo_feed(broker, symbol: str, start: Decimal, seed: int, quotes: bool = True) -> None:
-    """Random walk with bursts, printed as trades and a 1-2 cent spread."""
+async def demo_feed(broker, symbol: str, start: Decimal, seed: int, quotes: bool = True, engine=None,
+                    pause_s: float = 300.0) -> None:
+    """Random walk with bursts, printed as trades with a 1-3 cent spread.
+
+    Follows the LULD rules like a real ticker: no trade prints outside the halt bands; if the bid sits at
+    the upper band (or the offer at the lower band) for 15 s, trading pauses for 5 minutes and reopens
+    with a new reference price. (Overnight bands only stop prints; there is no automatic pause.)"""
     rnd = random.Random(seed)
     px = float(start)
     drift = 0.0
+    pinned_since = None
+    halt_until = 0.0
+    luld = engine._m(symbol).luld if engine is not None else None
     while True:
+        now = time.time()
+        if symbol in broker.halted:
+            if now >= halt_until:
+                px = max(0.5, px * (1 + rnd.uniform(-0.05, 0.05)))      # reopening auction price
+                p = Decimal(f"{px:.2f}")
+                if luld is not None:
+                    luld.reopen(now, p)
+                broker.set_halted(symbol, False)
+                broker.print_trade(symbol, p, rnd.randint(50, 200) * 100, ts=now)
+                if quotes:
+                    broker.set_quote(symbol, p, p + Decimal("0.01"), ts=now)
+            await asyncio.sleep(0.25)
+            continue
         if rnd.random() < 0.01:
             drift = rnd.choice([-1, 1]) * rnd.uniform(0.0005, 0.002)
         drift *= 0.995
         px = max(0.5, px * (1 + drift + rnd.gauss(0, 0.0012)))
         p = Decimal(f"{px:.2f}")
-        spread = Decimal(rnd.choice(["0.01", "0.01", "0.02"]))
-        broker.print_trade(symbol, p, rnd.randint(1, 30) * 100, ts=time.time())
+        spread = Decimal(rnd.choice(["0.01", "0.01", "0.02", "0.03"]))
+        hb = engine._m(symbol).halt_bands(now) if engine is not None else None
+        if hb is not None:
+            p = min(max(p, hb.lower), hb.upper)                   # nothing prints outside the bands
+            px = float(p)
+        bid, ask = (p - spread, p) if rnd.random() < 0.5 else (p, p + spread)   # the print hit the ask or the bid
+        if hb is not None:
+            if p >= hb.upper:
+                bid, ask = hb.upper, hb.upper + spread           # limit up: best bid at the band
+            elif p <= hb.lower:
+                bid, ask = max(Decimal("0.01"), hb.lower - spread), hb.lower
+        broker.print_trade(symbol, p, rnd.randint(1, 30) * 100, ts=now)
         if quotes:
-            broker.set_quote(symbol, p, p + spread, ts=time.time())
+            broker.set_quote(symbol, bid, ask, ts=now)
+        pinned = hb is not None and hb.kind == "regular" and (bid >= hb.upper or ask <= hb.lower)
+        if pinned:
+            pinned_since = pinned_since or now
+            if now - pinned_since >= 15:
+                halt_until = now + pause_s
+                pinned_since = None
+                broker.set_halted(symbol, True, "LULD volatility pause (5 min)")
+        else:
+            pinned_since = None
         await asyncio.sleep(0.25)
 
 
@@ -77,24 +118,40 @@ def handle_command(engine: Engine, msg: dict) -> dict:
     sym = msg.get("symbol")
     c = msg.get("cmd")
     if c == "level":
-        engine.set_level(sym, msg.get("price"))
+        price = msg.get("price")
+        if price is not None and msg.get("cushion"):
+            q = engine.quote(sym)
+            if q is not None:
+                price = cushioned(D(price), (q.bid + q.ask) / 2, q, engine.cfg)
+        engine.set_level(sym, price)
         return {"ok": True, "info": "risk level cleared" if msg.get("price") is None else f"risk level {msg.get('price')}"}
     if c == "level_key":
         m = engine._m(sym)
         k = msg["key"]
-        val = {"Q": m.hod or m.pm_high or m.ah_high, "W": m.pm_high, "E": m.bars_1m.last_completed and m.bars_1m.last_completed.h,
-               "Z": m.lod or m.pm_low or m.ah_low, "X": m.pm_low, "C": m.bars_1m.last_completed and m.bars_1m.last_completed.l}[k]
+        lc, cur = m.bars_1m.last_completed, m.bars_1m.current
+        val = {"Q": m.hod or m.pm_high or m.ah_high, "W": m.pm_high, "E": lc and lc.h, "EN": cur and cur.h,
+               "Z": m.lod or m.pm_low or m.ah_low, "X": m.pm_low, "C": lc and lc.l, "CN": cur and cur.l}[k]
+        names = dict(Q="HOD", W="PM high", E="1-min high", EN="current 1-min high", Z="LOD", X="PM low",
+                     C="1-min low", CN="current 1-min low")
         if val is None:
-            return {"ok": False, "error": f"no {dict(Q='HOD', W='PM high', E='1-min high', Z='LOD', X='PM low', C='1-min low')[k]} yet this session"}
+            return {"ok": False, "error": f"no {names[k]} yet this session"}
+        q = engine.quote(sym)
+        if q is None:
+            return {"ok": False, "error": "no quote"}
+        top = k in ("Q", "W", "E", "EN")
+        # Trader 2026-12-18: the stop sits beyond the level by the spread (min 2 cents), not on it.
+        val = D(val) + cushion(q, engine.cfg) if top else D(val) - cushion(q, engine.cfg)
         if sym in engine.trades:
             tr = engine.trades[sym]
-            top = k in "QWE"
             if top != (tr.side is Side.SHORT):
                 return {"ok": False, "error": "that level key is for the other side"}
             err = engine.move_stop(sym, val)
-            return {"ok": err is None, "error": err}
+            return {"ok": err is None, "error": err, "info": None if err else f"stop {val} ({names[k]} + cushion)"}
         engine.set_level(sym, val)
-        return {"ok": True, "info": f"risk level {val}"}
+        return {"ok": True, "info": f"risk level {val} ({names[k]} {'+' if top else '−'} cushion)"}
+    if c == "auto_exit":
+        msg_ = engine.toggle_auto_exit(sym)
+        return {"ok": msg_ != "no position", "error": msg_, "info": msg_}
     if c == "enter":
         r = engine.enter(sym, Side(msg["side"]), bool(msg.get("big")))
         if isinstance(r, Rejection):
@@ -106,7 +163,11 @@ def handle_command(engine: Engine, msg: dict) -> dict:
     if c == "exit_partial":
         return {"ok": True, "info": engine.partial_exit(sym, Decimal(str(msg["fraction"])))}
     if c == "stop":
-        err = engine.move_stop(sym, msg["price"]) if "price" in msg else engine.stop_to(sym, msg["which"])
+        price = msg.get("price")
+        if price is not None and msg.get("cushion") and engine.quote(sym) is not None:
+            q = engine.quote(sym)
+            price = cushioned(D(price), (q.bid + q.ask) / 2, q, engine.cfg)
+        err = engine.move_stop(sym, price) if price is not None else engine.stop_to(sym, msg["which"])
         return {"ok": err is None, "error": err}
     if c == "target":
         engine.set_target(sym, r_mult=msg.get("r"), price=msg.get("price"))
@@ -231,6 +292,15 @@ async def run_demo(cfg, symbol: str) -> None:
     broker = SimBroker(cfg, auto=True, net_liq=str(cfg.broker.sim.net_liq_previous_close),
                        buying_power=str(cfg.broker.sim.buying_power))
     broker.shortable[symbol] = 1_000_000
+    d = cfg.demo
+
+    def ibkr_fixed(action, qty, px):
+        # IBKR Pro Fixed: $0.005/share, min $1.00, max 1% of the trade value; FINRA TAF on sells
+        c = min(max(D(d.commission_min), qty * D(d.commission_per_share)), qty * px * D(d.commission_max_pct))
+        if action is Action.SELL:
+            c += min(qty * D(d.finra_taf_per_share), Decimal("8.30"))
+        return c.quantize(Decimal("0.01"))
+    broker.commission_model = ibkr_fixed
     broker.overnight_ok.add(symbol)                     # demo only: lets you try entries at any hour
     risk = LocalRiskClient(RiskEngine(cfg, RiskStore(":memory:")))
     engine = Engine(cfg, broker, risk, EngineStore(":memory:"))
@@ -261,9 +331,11 @@ async def run_demo(cfg, symbol: str) -> None:
             tracker.poll()
             await asyncio.sleep(float(cfg.movers.scan_interval_s))
 
-    feeds = [demo_feed(broker, s_, px, int(cfg.demo.seed) + i + 1)
+    pause = float(cfg.demo.get("halt_pause_s", 300))
+    feeds = [demo_feed(broker, s_, px, int(cfg.demo.seed) + i + 1, engine=engine, pause_s=pause)
              for i, (s_, (pc, px)) in enumerate(others.items())]
-    await asyncio.gather(demo_feed(broker, symbol, last, int(cfg.demo.seed)), *feeds, scan_loop(),
+    await asyncio.gather(demo_feed(broker, symbol, last, int(cfg.demo.seed), engine=engine, pause_s=pause),
+                         *feeds, scan_loop(),
                          ui_server(engine, [symbol], tracker), guard_loop(engine, float(cfg.guard.interval_s)),
                          update_watch())
 

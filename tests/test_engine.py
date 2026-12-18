@@ -77,13 +77,13 @@ def test_20_short_near_hod(make_engine):
     e, b, *_ = make_engine()
     _hod_500(e, b)
     q(b, "ABC", "4.60", "4.60")
-    p = e.preview("ABC", Side.SHORT)                         # no level: stop goes at HOD
-    assert p.risk_level == Dec("5.00") and p.auto_level and p.shares == 5
+    p = e.preview("ABC", Side.SHORT)                         # no level: stop goes at HOD + cushion (2c min)
+    assert p.risk_level == Dec("5.02") and p.auto_level and p.shares == 4
     e.set_level("ABC", "4.80")                               # tighter: kept
     p = e.preview("ABC", Side.SHORT)
     assert p.risk_level == Dec("4.80") and not p.auto_level
-    e.set_level("ABC", "5.20")                               # wider: moved to HOD
-    assert e.preview("ABC", Side.SHORT).risk_level == Dec("5.00")
+    e.set_level("ABC", "5.20")                               # wider: also kept (trader 2026-12-18: drag wins)
+    assert e.preview("ABC", Side.SHORT).risk_level == Dec("5.20")
 
 
 def test_20_not_near_hod_still_needs_level(make_engine):

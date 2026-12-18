@@ -10,8 +10,29 @@ from engine.risk.core import Limits, RiskEngine, RiskStore, sizing_balance
 DAY = dt.date(2026, 12, 14)
 
 
-def eng(cfg, tmp_path, name="r.sqlite"):
-    return RiskEngine(cfg, RiskStore(tmp_path / name))
+def eng(cfg, tmp_path, name="r.sqlite", virtual=False):
+    # These tests cover sizing from the broker's balance; virtual-balance tests pass virtual=True.
+    c = cfg.with_overrides({"account": {"virtual": virtual}})
+    return RiskEngine(c, RiskStore(tmp_path / name))
+
+
+def test_virtual_balance_ignores_broker_and_moves_with_results(cfg, tmp_path):
+    r = eng(cfg, tmp_path, virtual=True)
+    r.start_day(DAY, Dec("250000"))                          # the paper account's real balance is ignored
+    assert r.limits.sizing_balance == Dec("2000") and r.limits.normal_risk == Dec("2.00")
+    r.record_closed_trade("ABC", Dec("12.50"), DAY)          # a win adds
+    r.record_costs("ABC", commissions=Dec("2.00"))           # commissions come off
+    r.record_closed_trade("ABC", Dec("-3.00"), DAY)
+    st = r.status()
+    assert Dec(st["virtual_balance"]) == Dec("2007.50") and Dec(st["day_net"]) == Dec("7.50")
+    assert r.daily_loss() == Dec("3.00")                      # loss counter: losses only (SPEC §3)
+    r2 = eng(cfg, tmp_path, virtual=True)                    # persisted
+    assert Dec(r2.status()["virtual_balance"]) == Dec("2007.50")
+    r2.start_day(DAY + dt.timedelta(days=1), Dec("250000"))
+    assert r2.limits.sizing_balance == Dec("2000")             # under $3,000: stays at $2,000 (SPEC §3)
+    r2.record_closed_trade("ABC", Dec("1100"), DAY + dt.timedelta(days=1))
+    r2.start_day(DAY + dt.timedelta(days=2), Dec("250000"))
+    assert r2.limits.sizing_balance == Dec("3107.50")
 
 
 # ---- 13 / 14 / 21: sizing balance -------------------------------------------------
