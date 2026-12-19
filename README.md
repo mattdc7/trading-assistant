@@ -175,3 +175,9 @@ Not yet done:
 8. **On-screen entry buttons** originally asked for a confirmation click; the trader removed it on 2026-12-17.
 9. **Position found after restart with no app stop**: the app does not invent a stop. It alerts and blocks
    entries; the first stop key or click places the stop.
+
+### Drawing changes (2026-12-18, evening)
+- Trend lines follow the mouse smoothly (no snapping to candles; prices round to the cent on release) and redraw live on every chart.
+- Trend line ends can be dragged past the last candle; handles show on the ends when you hover the line.
+- Right-click a trend line → "Extend line to the right" (or "Stop extending right").
+- Measure stats sit below the box for a drop and above it for a rise.

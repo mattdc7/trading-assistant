@@ -30,7 +30,7 @@ type TF = "5s" | "1m" | "15m" | "1d";
 const TF_SEC: Record<TF, number> = { "5s": 5, "1m": 60, "15m": 900, "1d": 86400 };
 const TF_LABEL: Record<TF, string> = { "5s": "5 sec", "1m": "1 min", "15m": "15 min", "1d": "Daily" };
 /** A drawing shared by every chart of the ticker. Times are chart (ET) seconds. */
-type Drawing = { id: number; kind: "hline"; price: number } | { id: number; kind: "trend"; t1: number; p1: number; t2: number; p2: number };
+type Drawing = { id: number; kind: "hline"; price: number } | { id: number; kind: "trend"; t1: number; p1: number; t2: number; p2: number; ext?: boolean };
 type Measure = { t1: number; p1: number; t2: number; p2: number };
 type DragState =
   | { kind: "line"; name: string; price: number }
@@ -59,7 +59,10 @@ class ChartView {
   addDrawing: (d: Drawing) => void = () => {};
   removeDrawing: (id: number) => void = () => {};
   onCrosshair: (time: number | null, price: number | null) => void = () => {};
-  drawn = new Map<number, { line?: IPriceLine; series?: ISeriesApi<"Line"> }>();
+  drawn = new Map<number, { line?: IPriceLine }>();
+  svg: SVGSVGElement;
+  hover: number | null = null;
+  svgHtml = "";
   tool: "hline" | "trend" | "measure" | null = null;
   anchor: { time: number; price: number } | null = null;
   measure: Measure | null = null;
@@ -115,6 +118,12 @@ class ChartView {
     this.measureBox = document.createElement("div");
     this.measureBox.className = "measure hidden";
     el.appendChild(this.measureBox);
+    // trend lines are drawn on an SVG overlay at fractional bar positions, so they follow the mouse and can run past the last bar
+    this.svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    this.svg.setAttribute("class", "trends");
+    el.appendChild(this.svg);
+    const frame = () => { this.drawTrends(); if (this.measure) this.drawMeasure(); requestAnimationFrame(frame); };
+    requestAnimationFrame(frame);
     this.menu = document.createElement("div");
     this.menu.className = "ctxmenu hidden";
     el.appendChild(this.menu);
@@ -139,6 +148,7 @@ class ChartView {
       if (this.drag) return this.dragTo(x, y);
       if (e.target instanceof Node && el.contains(e.target) && !this.tool) {
         const h = this.hitTest(x, y);
+        this.hover = h && (h.kind === "trend-move" || h.kind === "trend-end") ? h.id : null;
         el.style.cursor = !h ? "" : h.kind === "line" || h.kind === "hline" ? "ns-resize" : h.kind === "trend-move" ? "move" : "nwse-resize";
       }
     });
@@ -150,7 +160,13 @@ class ChartView {
       this.chart.applyOptions({ handleScroll: true, handleScale: true });
       el.style.cursor = "";
       if (d.kind === "line") this.onDragEnd(d.name, d.price);
-      else if (d.kind !== "measure-corner") this.onDrawingsChanged();
+      else if (d.kind !== "measure-corner") {
+        const dr = this.getDrawings().find((g) => g.id === d.id);
+        const r2 = (v: number) => Math.round(v * 100) / 100;
+        if (dr?.kind === "trend") { dr.p1 = r2(dr.p1); dr.p2 = r2(dr.p2); }
+        if (dr?.kind === "hline") dr.price = r2(dr.price);
+        this.onDrawingsChanged();
+      }
     });
 
     // ---- right-click menu
@@ -159,7 +175,9 @@ class ChartView {
       const r = el.getBoundingClientRect();
       const h = this.hitTest(e.clientX - r.left, e.clientY - r.top);
       this.menuTarget = h && (h.kind === "hline" || h.kind === "trend-move" || h.kind === "trend-end") ? h.id : null;
+      const tgt = this.getDrawings().find((g) => g.id === this.menuTarget);
       this.menu.innerHTML = (this.menuTarget !== null ? `<button data-t="delete">Delete this line</button>` : "") +
+        (tgt?.kind === "trend" ? `<button data-t="ext">${tgt.ext ? "Stop extending right" : "Extend line to the right"}</button>` : "") +
         `<button data-t="hline">Horizontal line</button><button data-t="trend">Trend line</button>
          <button data-t="measure">Measure (peak to trough)</button><button data-t="clear">Delete all drawings</button>`;
       this.menu.querySelectorAll<HTMLButtonElement>("button").forEach((b) => (b.onclick = (ev) => {
@@ -167,6 +185,7 @@ class ChartView {
         this.menu.classList.add("hidden");
         const t = b.dataset.t!;
         if (t === "delete" && this.menuTarget !== null) return this.removeDrawing(this.menuTarget);
+        if (t === "ext") { if (tgt?.kind === "trend") tgt.ext = !tgt.ext; return this.onDrawingsChanged(); }
         if (t === "clear") { for (const d of [...this.getDrawings()]) this.removeDrawing(d.id); this.measure = null; this.drawMeasure(); return; }
         this.setTool(t as any);
       }));
@@ -242,10 +261,59 @@ class ChartView {
   }
 
   // ---------------------------------------------------------------- hit testing and dragging
+  /** Time to a fractional bar position: between bars it interpolates, past either end it extends at this chart's bar size. */
+  toLogical(t: number): number | null {
+    const d = this.data, n = d.length;
+    if (!n) return null;
+    if (t <= d[0].time) return (t - d[0].time) / this.sec;
+    if (t >= d[n - 1].time) return n - 1 + (t - d[n - 1].time) / this.sec;
+    let lo = 0, hi = n - 1;
+    while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (d[mid].time <= t) lo = mid; else hi = mid; }
+    return lo + (t - d[lo].time) / (d[hi].time - d[lo].time);
+  }
+
+  fromLogical(l: number): number | null {
+    const d = this.data, n = d.length;
+    if (!n) return null;
+    if (l <= 0) return d[0].time + l * this.sec;
+    if (l >= n - 1) return d[n - 1].time + (l - (n - 1)) * this.sec;
+    const i = Math.floor(l);
+    return d[i].time + (l - i) * (d[i + 1].time - d[i].time);
+  }
+
+  tx(t: number): number | null {
+    const l = this.toLogical(t);
+    const ts = this.chart.timeScale();
+    const c0 = ts.logicalToCoordinate(0 as any), c1 = ts.logicalToCoordinate(1 as any);
+    return l === null || c0 === null || c1 === null ? null : c0 + l * (c1 - c0);
+  }
+
+  xt(x: number): number | null {
+    // coordinateToLogical rounds to whole bars; work out the fraction from the bar spacing so lines follow the mouse
+    const ts = this.chart.timeScale();
+    const c0 = ts.logicalToCoordinate(0 as any), c1 = ts.logicalToCoordinate(1 as any);
+    if (c0 === null || c1 === null || c1 === c0) return null;
+    return this.fromLogical((x - c0) / (c1 - c0));
+  }
+
   xy(t: number, p: number): [number, number] | null {
-    const x = this.chart.timeScale().timeToCoordinate(this.snap(t) as UTCTimestamp);
+    const x = this.tx(t);
     const y = this.candles.priceToCoordinate(p);
     return x === null || y === null ? null : [x, y];
+  }
+
+  /** The trend line's two ends on screen; an extended line runs on to the right edge. */
+  trendEnds(d: Drawing & { kind: "trend" }): { a: [number, number]; b: [number, number]; far: [number, number] } | null {
+    const a = this.xy(d.t1, d.p1), b = this.xy(d.t2, d.p2);
+    if (!a || !b) return null;
+    const [l, r] = a[0] <= b[0] ? [a, b] : [b, a];
+    let far = r;
+    if (d.ext && r[0] > l[0]) {
+      const w = this.chart.timeScale().width();
+      far = [w, l[1] + ((r[1] - l[1]) * (w - l[0])) / (r[0] - l[0])];
+      if (far[0] < r[0]) far = r;
+    }
+    return { a, b, far: d.ext ? far : (a[0] <= b[0] ? b : a) };
   }
 
   hitTest(x: number, y: number): DragState | null {
@@ -261,13 +329,15 @@ class ChartView {
         if (c !== null && Math.abs(c - y) <= 5) return { kind: "hline", id: d.id };
         continue;
       }
-      const a = this.xy(d.t1, d.p1), b = this.xy(d.t2, d.p2);
-      if (!a || !b) continue;
+      const e = this.trendEnds(d);
+      if (!e) continue;
+      const { a, b } = e;
       if (Math.hypot(x - a[0], y - a[1]) <= 8) return { kind: "trend-end", id: d.id, end: 1 };
       if (Math.hypot(x - b[0], y - b[1]) <= 8) return { kind: "trend-end", id: d.id, end: 2 };
-      const len2 = (b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2;
-      const u = len2 ? Math.max(0, Math.min(1, ((x - a[0]) * (b[0] - a[0]) + (y - a[1]) * (b[1] - a[1])) / len2)) : 0;
-      if (Math.hypot(x - (a[0] + u * (b[0] - a[0])), y - (a[1] + u * (b[1] - a[1]))) <= 5) {
+      const s0 = a[0] <= b[0] ? a : b, s1 = e.far;
+      const len2 = (s1[0] - s0[0]) ** 2 + (s1[1] - s0[1]) ** 2;
+      const u = len2 ? Math.max(0, Math.min(1, ((x - s0[0]) * (s1[0] - s0[0]) + (y - s0[1]) * (s1[1] - s0[1])) / len2)) : 0;
+      if (Math.hypot(x - (s0[0] + u * (s1[0] - s0[0])), y - (s0[1] + u * (s1[1] - s0[1]))) <= 5) {
         return { kind: "trend-move", id: d.id, x0: x, y0: y, orig: { x1: a[0], y1: a[1], x2: b[0], y2: b[1] } };
       }
     }
@@ -281,7 +351,7 @@ class ChartView {
   dragTo(x: number, y: number) {
     const d = this.drag!;
     const p = this.candles.coordinateToPrice(y) as number | null;
-    const toT = (px: number) => this.chart.timeScale().coordinateToTime(px) as number | null;
+    const toT = (px: number) => this.xt(px);
     if (d.kind === "line") {
       if (p === null) return;
       d.price = Math.round(p * 100) / 100;
@@ -303,22 +373,22 @@ class ChartView {
     const dr = this.getDrawings().find((g) => g.id === d.id);
     if (!dr) return;
     if (d.kind === "hline" && dr.kind === "hline") {
-      if (p !== null) dr.price = Math.round(p * 100) / 100;
+      if (p !== null) dr.price = p;
     } else if (dr.kind === "trend") {
       if (d.kind === "trend-end") {
         const t = toT(x);
         if (t === null || p === null) return;
-        if (d.end === 1) { dr.t1 = t; dr.p1 = Math.round(p * 100) / 100; } else { dr.t2 = t; dr.p2 = Math.round(p * 100) / 100; }
+        if (d.end === 1) { dr.t1 = t; dr.p1 = p; } else { dr.t2 = t; dr.p2 = p; }
       } else if (d.kind === "trend-move") {
         const dx = x - d.x0, dy = y - d.y0;
         const t1 = toT(d.orig.x1 + dx), t2 = toT(d.orig.x2 + dx);
         const p1 = this.candles.coordinateToPrice(d.orig.y1 + dy) as number | null;
         const p2 = this.candles.coordinateToPrice(d.orig.y2 + dy) as number | null;
         if (t1 === null || t2 === null || p1 === null || p2 === null) return;
-        Object.assign(dr, { t1, t2, p1: Math.round(p1 * 100) / 100, p2: Math.round(p2 * 100) / 100 });
+        Object.assign(dr, { t1, t2, p1, p2 });
       }
     }
-    this.renderDrawings();
+    if (dr.kind === "hline") this.renderDrawings();   // trend lines redraw every frame on every chart
   }
 
   // ---------------------------------------------------------------- drawing tools
@@ -333,17 +403,18 @@ class ChartView {
 
   toolClick(x: number, y: number) {
     const price = this.candles.coordinateToPrice(y) as number | null;
-    const time = this.chart.timeScale().coordinateToTime(x) as number | null;
+    const time = this.xt(x);
     if (price === null) return;
     const p = Math.round(price * 100) / 100;
     if (this.tool === "hline") {
       this.tool = null;
       return this.addDrawing({ id: 0, kind: "hline", price: p });
     }
-    if (time === null) return this.onTool("Click on the candles, not past the last bar");
+    if (time === null) return this.onTool("Wait for the chart to load, then click again");
     if (!this.anchor) { this.anchor = { time, price: p }; return; }
     if (this.tool === "trend") {
-      if (this.snap(time) === this.snap(this.anchor.time)) return;
+      const ax = this.tx(this.anchor.time);
+      if (ax !== null && Math.abs(ax - x) < 3) return;
       const a = this.anchor;
       this.tool = null; this.anchor = null;
       return this.addDrawing({ id: 0, kind: "trend", t1: a.time, p1: a.price, t2: time, p2: p });
@@ -367,19 +438,30 @@ class ChartView {
         else r.line = this.candles.createPriceLine({ price: d.price, color: "#e6edf3", lineWidth: 1, lineStyle: LineStyle.Solid, axisLabelVisible: true, title: "line" });
         continue;
       }
-      const pts = [{ t: this.snap(d.t1), p: d.p1 }, { t: this.snap(d.t2), p: d.p2 }].sort((a, b) => a.t - b.t);
-      if (!r.series) {
-        r.series = this.chart.addSeries(LineSeries, { color: "#e6edf3", lineWidth: 2, priceLineVisible: false,
-          lastValueVisible: false, crosshairMarkerVisible: false, autoscaleInfoProvider: () => null });
-      }
-      r.series.setData(pts[0].t === pts[1].t ? [] : pts.map((q) => ({ time: q.t as UTCTimestamp, value: q.p })));
     }
     for (const [id, r] of [...this.drawn]) {
       if (keep.has(id)) continue;
       if (r.line) this.candles.removePriceLine(r.line);
-      if (r.series) this.chart.removeSeries(r.series);
       this.drawn.delete(id);
     }
+  }
+
+  /** Trend lines on the SVG overlay, clipped to the plot; handles show on hover or while dragging. */
+  drawTrends() {
+    const ts = this.chart.timeScale();
+    const w = ts.width(), h = this.chart.paneSize(0).height;
+    this.svg.setAttribute("width", `${w}`); this.svg.setAttribute("height", `${h}`);
+    let out = "";
+    const active = this.drag && (this.drag.kind === "trend-end" || this.drag.kind === "trend-move") ? this.drag.id : this.hover;
+    for (const d of this.getDrawings()) {
+      if (d.kind !== "trend") continue;
+      const e = this.trendEnds(d);
+      if (!e) continue;
+      const s0 = e.a[0] <= e.b[0] ? e.a : e.b;
+      out += `<line x1="${s0[0]}" y1="${s0[1]}" x2="${e.far[0]}" y2="${e.far[1]}" stroke="#e6edf3" stroke-width="2"/>`;
+      if (d.id === active) for (const q of [e.a, e.b]) out += `<circle cx="${q[0]}" cy="${q[1]}" r="4.5" fill="#101418" stroke="#58a6ff" stroke-width="2"/>`;
+    }
+    if (out !== this.svgHtml) { this.svgHtml = out; this.svg.innerHTML = out; }
   }
 
   drawMeasure() {
