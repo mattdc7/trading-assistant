@@ -206,6 +206,23 @@ class IBKRPaperAdapter(BrokerAdapter):
         asks = [(D(l.price), int(l.size), l.marketMaker) for l in (t.domAsks or [])]
         return (bids, asks) if bids or asks else None
 
+    async def intraday_history(self, symbol: str) -> list:
+        bars = await self.ib.reqHistoricalDataAsync(self.contract(symbol), endDateTime="", durationStr="1 D",
+                                                    barSizeSetting="1 min", whatToShow="TRADES", useRTH=False,
+                                                    formatDate=2)
+        today = dt.datetime.now(ET).date()
+        out = []
+        for b in bars or []:
+            d = b.date if isinstance(b.date, dt.datetime) else None
+            if d is None:
+                continue
+            if d.tzinfo is None:
+                d = d.replace(tzinfo=dt.timezone.utc)
+            if d.astimezone(ET).date() != today:
+                continue
+            out.append((int(d.timestamp()), b.open, b.high, b.low, b.close, int(b.volume or 0)))
+        return out
+
     async def daily_history(self, symbol: str) -> list[dict]:
         bars = await self.ib.reqHistoricalDataAsync(self.contract(symbol), endDateTime="", durationStr="1 Y",
                                                     barSizeSetting="1 day", whatToShow="TRADES", useRTH=True)

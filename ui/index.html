@@ -57,14 +57,15 @@
   .banner.info { background: #12324f; color: #cfe6ff; }
   #help { background: #11161c; border-radius: 6px; padding: 4px 6px; flex: none; }
   .kbhead { margin-bottom: 3px; font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .kbrow { display: flex; gap: 3px; margin-bottom: 3px; }
-  .key { width: 66px; border-radius: 4px; background: #1b2229; border: 1px solid #2b333c; padding: 1px 2px; font-size: 10px; line-height: 1.1; display: flex; flex-direction: column; gap: 1px; }
-  .key b { font-size: 9.5px; color: #9aa4ae; line-height: 1; } .key span { font-size: 9px; color: #aeb7c0; }
-  .key.wide { width: 34px; } .key.wide b { font-size: 9px; color: #7d8590; }
-  .kbtn { width: 100%; padding: 1px 1px; font-size: 10px; font-weight: 600; line-height: 1.2; color: #e6edf3; background: rgba(255,255,255,.08);
-    border-color: rgba(255,255,255,.2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .kbrow { display: flex; gap: 2px; margin-bottom: 2px; align-items: stretch; }
+  .key { width: 68px; border-radius: 4px; background: #1b2229; border: 1px solid #2b333c; padding: 1px 2px; font-size: 10px; line-height: 1.05; display: flex; flex-direction: column; gap: 1px; }
+  .key b { font-size: 9px; color: #9aa4ae; line-height: 1; } .key span { font-size: 8.5px; color: #aeb7c0; }
+  .key.wide { width: 26px; } .key.wide b { font-size: 8.5px; color: #7d8590; }
+  .kbtn { width: 100%; padding: 0 2px; font-size: 9.5px; font-weight: 600; line-height: 1.3; color: #e6edf3; background: rgba(255,255,255,.08);
+    border-color: rgba(255,255,255,.2); white-space: nowrap; overflow: hidden; display: flex; justify-content: space-between; gap: 2px; border-radius: 3px; }
   .kbtn:hover { background: rgba(255,255,255,.2); }
-  .kbtn i { display: block; font-style: normal; font-weight: 400; font-size: 8.5px; line-height: 1; color: #c0c8d0; }
+  .kbtn i { font-style: normal; font-weight: 400; font-size: 8.5px; color: #c0c8d0; }
+  .kbtn.flip { background: #5b2ca0; border-color: #b388ff; color: #fff; }
   .kbtn.danger { background: #8e1519; border-color: #da3633; color: #fff; }
   .key.entry { background: #0f3d2e; border-color: #1f7a55; } .key.exit { background: #4a1f1f; border-color: #8e3a3a; }
   .key.stop { background: #1d2f4f; border-color: #3a5d99; } .key.level { background: #3d3214; border-color: #8a6d1f; }
@@ -103,6 +104,8 @@
   .measure .h.bl { left: -5px; bottom: -5px; } .measure .h.tr { right: -5px; top: -5px; }
   .measure span { position: absolute; left: 0; bottom: 100%; margin-bottom: 4px; white-space: nowrap; background: #161b22; border: 1px solid #30363d;
     border-radius: 4px; padding: 2px 6px; font: 12px monospace; color: #e6edf3; }
+  .xhair { position: absolute; left: 0; right: 0; height: 0; border-top: 1px dashed rgba(200,210,220,.55); z-index: 3; pointer-events: none; }
+  .xhair span { position: absolute; right: 2px; top: -9px; background: #4a5561; color: #fff; font: 11px monospace; padding: 0 4px; border-radius: 2px; }
 </style>
 </head>
 <body>
@@ -116,7 +119,6 @@
       <div id="log"><div class="loghead">Trades</div><div id="trades"></div><div class="loghead">Alerts</div><div id="alerts"></div></div>
       <div id="help"></div></div>
   </main>
-  <div id="buttons"></div>
   <input id="tickerbox" class="hidden" placeholder="Ticker, then Enter" spellcheck="false">
   <div id="toasts"></div>
   <script src="dist/app.js"></script>

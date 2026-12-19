@@ -135,6 +135,19 @@ Not yet done:
   guard alert.
 - **Auto risk level fixes:** at a fresh high/low it is never closer than the minimum stop distance (it was
   being rejected), and after 4 pm it uses the after-hours high/low.
+
+## Trader changes (2026-12-18, third list)
+
+- Paper loads today's 1-minute history (extended hours) from IBKR when a ticker opens, so PM high/low,
+  HOD/LOD, AH high/low and VWAP are right even if the app starts mid-day. The demo builds a full day from
+  4:00 ET.
+- Steady charts: only candles and the session levels size the price scale; R lines, the risk level and the
+  target move over it without rescaling.
+- The bottom button bar is gone: every action is on the clickable keyboard map (shortcut on each button,
+  Flip in purple, PANIC all added). The horizontal crosshair shows on every chart even where that time
+  isn't visible.
+- Demo spread changes occasionally instead of on every print (the shares-allowed number sizes from the
+  ask + 2 spreads, so spread jumps moved it a lot).
 - The launchers download and install any new version from GitHub when the app starts. A banner shows when a
   newer version appears while the app is open; it never restarts itself mid-session.
 

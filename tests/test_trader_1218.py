@@ -221,3 +221,17 @@ def test_book_and_chart_payloads(make_engine):
     bp = bars_payload(e, "ABC")
     assert len(bp["15m"]) == 3 and bp["15m"][0]["high"] == 3.14
     assert len(bp["1d"]) == 1 and bp["1d"][0]["low"] == 3.0
+
+
+def test_intraday_history_sets_all_session_levels(make_engine):
+    e, b, *_ = make_engine(clock=Clock(et_ts(17, 0)))
+    m = e._m("ABC")
+    b.print_trade("ABC", "3.50", 100, ts=et_ts(17, 0))               # live trading already started
+    hist = [(et_ts(4, 0), 2.0, 2.2, 1.9, 2.1, 1000), (et_ts(8, 0), 2.1, 2.6, 2.0, 2.5, 1000),
+            (et_ts(9, 30), 2.5, 3.4, 2.4, 3.3, 5000), (et_ts(15, 59), 3.3, 3.6, 3.2, 3.5, 5000),
+            (et_ts(16, 30), 3.5, 3.7, 3.4, 3.5, 900), (et_ts(17, 0), 9, 9, 9, 9, 1)]   # last one overlaps live: ignored
+    assert m.seed_history(hist) == 5
+    assert (m.pm_high, m.pm_low) == (Dec("2.6"), Dec("1.9"))
+    assert (m.hod, m.lod) == (Dec("3.6"), Dec("2.4"))
+    assert (m.ah_high, m.ah_low) == (Dec("3.7"), Dec("3.4"))
+    assert m.bars_1m.bars[0].t == int(et_ts(4, 0)) and m.vwap is not None

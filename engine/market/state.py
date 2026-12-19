@@ -131,6 +131,57 @@ class TickerState:
         self.completed = [(tf, b) for tf, b in (("5s", self.bars_5s.on_trade(ts, price, size)),
                                                 ("1m", self.bars_1m.on_trade(ts, price, size))) if b is not None]
 
+    def seed_history(self, bars: list) -> int:
+        """Today's 1-minute history from the broker [(start_ts, o, h, l, c, volume)], so PM high/low, HOD/LOD,
+        AH high/low, VWAP and the 1-min chart are right even when the app starts mid-day. Only bars before the
+        first live bar are used. Returns how many were added."""
+        first_live = self.bars_1m.bars[0].t if self.bars_1m.bars else (self.bars_1m.current.t if self.bars_1m.current else None)
+        hist = sorted(b for b in bars if first_live is None or b[0] < first_live)
+        if not hist:
+            return 0
+        segs: dict = {}
+        out: list[Bar] = []
+        for ts, o, h, l, c, v in hist:
+            o, h, l, c = D(o), D(h), D(l), D(c)
+            et = self.clock.to_et(ts)
+            if self.day is None or et.date() > self.day:
+                if self.day is not None:
+                    out, segs = [], {}
+                self._new_day(et.date())
+            sess = self.clock.session(ts)
+            if sess is Session.PRE:
+                self.pm_high = h if self.pm_high is None else max(self.pm_high, h)
+                self.pm_low = l if self.pm_low is None else min(self.pm_low, l)
+            elif sess is Session.REGULAR:
+                self.hod = h if self.hod is None else max(self.hod, h)
+                self.lod = l if self.lod is None else min(self.lod, l)
+                if self.luld is not None and self.luld.ref is None:
+                    self.luld.on_trade(ts, et, o)                 # opening price -> first band reference
+            elif sess is Session.AFTER:
+                self.ah_high = h if self.ah_high is None else max(self.ah_high, h)
+                self.ah_low = l if self.ah_low is None else min(self.ah_low, l)
+            anchor = self.clock.session_anchor(ts)
+            seg = segs.setdefault(anchor, VwapSegment(anchor))
+            seg.pv += (h + l + c) / 3 * int(v)
+            seg.vol += int(v)
+            if seg.vol:
+                seg.points.append((int(ts), seg.value))
+            out.append(Bar(int(ts), o, h, l, c, int(v)))
+        self.bars_1m.bars = out + self.bars_1m.bars
+        live = {s.anchor: s for s in self.vwap_segments}
+        for anchor, seg in segs.items():
+            if anchor in live:                                   # same session: history first, then live
+                lv = live[anchor]
+                lv.pv += seg.pv
+                lv.vol += seg.vol
+                lv.points = seg.points + lv.points
+            else:
+                self.vwap_segments.append(seg)
+        self.vwap_segments.sort(key=lambda s: s.anchor)
+        if self.last is None:
+            self.last = D(hist[-1][4])
+        return len(out)
+
     def _new_day(self, day: dt.date) -> None:
         self.day = day
         self.pm_high = self.pm_low = self.hod = self.lod = self.ah_high = self.ah_low = None

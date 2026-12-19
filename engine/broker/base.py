@@ -119,6 +119,10 @@ class BrokerAdapter(ABC):
     def depth(self, symbol: str):
         return None
 
+    async def intraday_history(self, symbol: str) -> list:
+        """Today's 1-minute bars, extended hours included: [(start_ts, o, h, l, c, volume)]."""
+        return []
+
     async def daily_history(self, symbol: str) -> list[dict]:
         """Daily bars before today: [{time, open, high, low, close, volume}] (time = ET midnight, epoch s)."""
         return []

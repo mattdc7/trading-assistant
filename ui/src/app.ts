@@ -64,6 +64,7 @@ class ChartView {
   anchor: { time: number; price: number } | null = null;
   measure: Measure | null = null;
   measureBox: HTMLDivElement;
+  xhair: HTMLDivElement;
   menu: HTMLDivElement;
   menuTarget: number | null = null;
   onTool: (msg: string) => void = () => {};
@@ -91,11 +92,12 @@ class ChartView {
         const res = original();
         if (!res || this.tf === "1d") return res;
         let { minValue, maxValue } = res.priceRange;
-        for (const [name, ln] of this.lines) {
-          if (name.startsWith("rev") || name.startsWith("draw")) continue;
+        // Only the candles and the session levels (PM/HOD/LOD/AH) size the chart, so it doesn't jump when
+        // the R lines, risk level or target move; those lines just move over a steady scale.
+        for (const name of ["hod", "lod", "pmh", "pml", "ahh", "ahl"]) {
+          const ln = this.lines.get(name);
+          if (!ln) continue;
           const p = ln.options().price;
-          if (name.startsWith("luld") && Math.abs(p - res.priceRange.maxValue) > 0.15 * res.priceRange.maxValue
-              && Math.abs(p - res.priceRange.minValue) > 0.15 * res.priceRange.minValue) continue;
           if (p < minValue) minValue = p;
           if (p > maxValue) maxValue = p;
         }
@@ -116,6 +118,9 @@ class ChartView {
     this.menu = document.createElement("div");
     this.menu.className = "ctxmenu hidden";
     el.appendChild(this.menu);
+    this.xhair = document.createElement("div");
+    this.xhair.className = "xhair hidden";
+    el.appendChild(this.xhair);
 
     // ---- pointer: drag drawings, measure corners and the app's lines (risk level, stops, target)
     el.addEventListener("mousedown", (e) => {
@@ -194,6 +199,7 @@ class ChartView {
         }
       }
       if (this.syncing) return;                              // moved by another chart: don't echo back
+      this.xhair.classList.add("hidden");                    // the mouse is on this chart
       if (!param.point) return this.onCrosshair(null, null);
       const price = this.candles.coordinateToPrice(param.point.y) as number | null;
       const time = (param.time as number | undefined) ?? (this.chart.timeScale().coordinateToTime(param.point.x) as number | null);
@@ -216,10 +222,20 @@ class ChartView {
   showCrosshair(time: number | null, price: number | null) {
     this.syncing = true;
     try {
-      if (time === null || price === null || !this.data.length) this.chart.clearCrosshairPosition();
+      const y = price === null ? null : this.candles.priceToCoordinate(price);
+      if (y === null || price === null) this.xhair.classList.add("hidden");
       else {
-        const t = Math.min(this.snap(time), this.data[this.data.length - 1].time);
-        this.chart.setCrosshairPosition(price, t as UTCTimestamp, this.candles);
+        this.xhair.style.top = `${y}px`;
+        this.xhair.innerHTML = `<span>${price.toFixed(2)}</span>`;
+        this.xhair.classList.remove("hidden");
+      }
+      const t = time === null ? null : this.snap(time);
+      const range = this.chart.timeScale().getVisibleRange();
+      if (t === null || price === null || !this.data.length || !range || t < (range.from as number) || t > (range.to as number)) {
+        this.chart.clearCrosshairPosition();
+      } else {
+        const tt = Math.max(this.data[0].time, Math.min(t, this.data[this.data.length - 1].time));
+        this.chart.setCrosshairPosition(price, tt as UTCTimestamp, this.candles);
       }
     } catch { /* time not on this chart */ }
     this.syncing = false;
@@ -492,7 +508,6 @@ class App {
     window.addEventListener("keyup", (e) => this.keys.keyUp(e));
     window.addEventListener("blur", () => this.keys.keyUp({ code: "KeyA" }));
     this.buildHelp();
-    this.buildButtons();
     document.querySelectorAll<HTMLElement>(".tabs").forEach((bar) => {
       const i = Number(bar.dataset.p);
       bar.innerHTML = (["5s", "1m", "15m", "1d"] as TF[]).map((tf) => `<button data-tf="${tf}">${TF_LABEL[tf]}</button>`).join("");
@@ -922,40 +937,6 @@ class App {
     });
   }
 
-  buildButtons() {
-    const btns: [string, string, Action][] = [
-      ["Long", "A+F", { kind: "enter", side: "long", big: false }], ["Big long", "Shift+F", { kind: "enter", side: "long", big: true }],
-      ["Short", "A+S", { kind: "enter", side: "short", big: false }], ["Big short", "Shift+S", { kind: "enter", side: "short", big: true }],
-      ["Stop BE", "B", { kind: "stop", which: "BE" }], ["Stop 1R", "1", { kind: "stop", which: "1R" }],
-      ["Slide", "G", { kind: "stop", which: "slide" }], ["Sell ½", "R", { kind: "exit_partial", fraction: 0.5 }],
-      ["Sell ¼", "Shift+R", { kind: "exit_partial", fraction: 0.25 }], ["Close", "A+R", { kind: "exit_full" }],
-      ["Target 5R", "Ctrl+5", { kind: "target", r: 5 as any }], ["Target size", "V", { kind: "target_size" }],
-      ["No 5R exit", "Shift+V", { kind: "auto_exit" }],
-      ["Esc", "Esc", { kind: "escape" }], ["PANIC", "Ctrl+X", { kind: "panic", all: false }],
-    ];
-    const el = document.getElementById("buttons")!;
-    const flip = document.createElement("button");
-    flip.innerHTML = "Flip <kbd>Ctrl+F</kbd>";
-    flip.className = "flipbtn";
-    flip.title = "Close this position and enter the other side. Asks for the new risk level first.";
-    flip.onclick = () => { flip.blur(); this.startFlip(); };   // blur: Enter must confirm, not click Flip again
-    el.appendChild(flip);
-    for (const [label, key, a] of btns) {
-      const b = document.createElement("button");
-      b.innerHTML = `${label} <kbd>${key}</kbd>`;
-      if (a.kind === "panic") b.className = "danger";
-      b.onclick = () => {
-        b.blur();     // so Enter/Space later can't press this button again
-        this.act(a);  // trader's rule 2026-12-16: no on-screen confirmation
-      };
-      el.appendChild(b);
-    }
-    const ack = document.createElement("button");
-    ack.innerHTML = "Seen guard alert: unblock entries <kbd>Ctrl+G</kbd>";
-    ack.onclick = () => { ack.blur(); this.send("guard_ack"); };
-    ack.title = "Acknowledge the Position Guard alert. Entries unblock only if the broker and the app now agree.";
-    el.appendChild(ack);
-  }
 }
 
 // On-screen keyboard: every hotkey drawn on its real key (US layout), coloured by kind.
@@ -981,7 +962,7 @@ const KEYS: Record<string, KeyDef> = {
   F: { kind: "entry", acts: [["Long", "A+F", { kind: "enter", side: "long", big: false }], ["Big long", "Shift+F", { kind: "enter", side: "long", big: true }], ["Flip", "Ctrl+F", { kind: "flip" }]] },
   G: { kind: "stop", acts: [["Slide stop", "G", { kind: "stop", which: "slide" }], ["Guard OK", "Ctrl+G", { kind: "guard_ack" }]] },
   Z: { kind: "level", acts: [["Risk LOD", "Z", lvl("Z")]] },
-  X: { kind: "level", acts: [["Risk PML", "X", lvl("X")], ["PANIC", "Ctrl+X", { kind: "panic", all: false }]] },
+  X: { kind: "level", acts: [["Risk PML", "X", lvl("X")], ["PANIC", "Ctrl+X", { kind: "panic", all: false }], ["PANIC all", "Ctrl+Shift+X", { kind: "panic", all: true }]] },
   C: { kind: "level", acts: [["Risk 1m L", "C", lvl("C")], ["Risk now L", "Shift+C", lvl("CN")]] },
   V: { kind: "stop", acts: [["Tgt size", "V", { kind: "target_size" }], ["No 5R exit", "Shift+V", { kind: "auto_exit" }]] },
   B: { kind: "stop", acts: [["Stop BE", "B", { kind: "stop", which: "BE" }]] },
@@ -1000,13 +981,14 @@ function keyboardMap(): string {
     const d = KEYS[k] ?? { kind: "none", acts: [] };
     const btns = d.acts.map(([label, hint, a]) => {
       KEY_ACTIONS.push(a);
-      const danger = a.kind === "panic" ? " danger" : "";
-      return `<button class="kbtn${danger}" data-ka="${KEY_ACTIONS.length - 1}" title="${label} (${hint})">${label}<i>${hint}</i></button>`;
+      const cls = a.kind === "panic" ? " danger" : a.kind === "flip" ? " flip" : "";
+      const short = hint.replace("Shift+", "⇧").replace("Ctrl+", "^");
+      return `<button class="kbtn${cls}" data-ka="${KEY_ACTIONS.length - 1}" title="${label} (${hint})">${label}<i>${short}</i></button>`;
     }).join("");
     const note = k === "A" ? `<span>hold + S/F/R</span>` : "";
     return `<div class="key ${d.kind}"><b>${k}</b>${btns}${note}</div>`;
   }).join("")}</div>`).join("");
-  return `<div class="kbhead"><b>Hotkeys</b> <span class="muted">click or press · A+ = hold A · F12 hides · right-click chart: draw / measure</span></div>${rows}`;
+  return `<div class="kbhead"><b>Hotkeys</b> <span class="muted">click or press · ⇧ Shift · ^ Ctrl · A+ hold A · F12 hides · right-click chart: draw</span></div>${rows}`;
 }
 
 function mergeBar(arr: Bar[], b: Bar | null) {

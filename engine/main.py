@@ -39,6 +39,7 @@ async def demo_feed(broker, symbol: str, start: Decimal, seed: int, quotes: bool
     drift = 0.0
     pinned_since = None
     halt_until = 0.0
+    spread = Decimal("0.01")
     luld = engine._m(symbol).luld if engine is not None else None
     while True:
         now = time.time()
@@ -59,7 +60,8 @@ async def demo_feed(broker, symbol: str, start: Decimal, seed: int, quotes: bool
         drift *= 0.995
         px = max(0.5, px * (1 + drift + rnd.gauss(0, 0.0012)))
         p = Decimal(f"{px:.2f}")
-        spread = Decimal(rnd.choice(["0.01", "0.01", "0.02", "0.03"]))
+        if rnd.random() < 0.03:                              # the spread changes now and then, not every print
+            spread = Decimal(rnd.choice(["0.01", "0.01", "0.01", "0.02", "0.03"]))
         hb = engine._m(symbol).halt_bands(now) if engine is not None else None
         if hb is not None:
             p = min(max(p, hb.lower), hb.upper)                   # nothing prints outside the bands
@@ -109,13 +111,27 @@ def demo_daily(start: Decimal, seed: int, days: int = 120) -> list[dict]:
     return out
 
 
-def seed_history(broker, symbol: str, start: Decimal, seed: int, minutes: int = 90) -> None:
+def seed_history(broker, symbol: str, start: Decimal, seed: int, minutes: int = 90) -> Decimal:
+    """Demo history from 4:00 ET today (yesterday before 4:00) up to now, so pre-market, regular and
+    after-hours highs/lows all exist like on a real trading day. Every 10 s, then every 5 s for the last
+    `minutes` minutes."""
+    import datetime as _dt
+    import math
+    from .sessions import ET
     rnd = random.Random(seed + 1)
     now = time.time()
-    px = float(start) * 0.8
-    for i in range(minutes * 12):
-        px = max(0.5, px * (1 + 0.0002 + rnd.gauss(0, 0.002)))
-        broker.print_trade(symbol, Decimal(f"{px:.2f}"), rnd.randint(1, 30) * 100, ts=now - (minutes * 60) + i * 5)
+    et_now = _dt.datetime.fromtimestamp(now, ET)
+    day = et_now.date() if et_now.hour >= 4 else et_now.date() - _dt.timedelta(days=1)
+    t = _dt.datetime(day.year, day.month, day.day, 4, 0, tzinfo=ET).timestamp()
+    times = []
+    while t < now - 5:
+        times.append(t)
+        t += 5 if t > now - minutes * 60 else 10
+    px = float(start) * 0.78
+    step = math.log(float(start) / px) / max(1, len(times))
+    for t in times:
+        px = max(0.5, px * math.exp(step + rnd.gauss(0, 0.0018)))
+        broker.print_trade(symbol, Decimal(f"{px:.2f}"), rnd.randint(1, 30) * 100, ts=t)
     return Decimal(f"{px:.2f}")
 
 
@@ -421,8 +437,9 @@ async def run_paper(cfg, symbol: str) -> None:
     broker.subscribe(symbol)
     try:
         engine._m(symbol).daily = await broker.daily_history(symbol)
+        engine._m(symbol).seed_history(await broker.intraday_history(symbol))
     except Exception:  # noqa: BLE001
-        log.exception("daily history failed")
+        log.exception("history request failed")
     engine.start_day()
     engine.reconcile()
     if skew > float(cfg.ops.max_clock_skew_s):
@@ -452,6 +469,14 @@ async def run_paper(cfg, symbol: str) -> None:
             engine._m(s).daily = await broker.daily_history(s)
         except Exception:  # noqa: BLE001 - the daily tab stays empty; trading is unaffected
             log.exception("daily history failed for %s", s)
+        await load_intraday(s)
+
+    async def load_intraday(s: str) -> None:
+        try:
+            n = engine._m(s).seed_history(await broker.intraday_history(s))
+            log.info("loaded %d 1-min bars of today's history for %s", n, s)
+        except Exception:  # noqa: BLE001 - levels then start from when the app started
+            log.exception("intraday history failed for %s", s)
 
     def on_focus(s: str) -> None:
         if s not in focused:
