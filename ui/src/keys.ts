@@ -114,6 +114,7 @@ export const HOTKEY_HELP: [string, string][] = [
   ["B", "Stop to break-even"], ["1 / 2 / 3", "Stop to 1R / 2R / 3R"], ["G", "Slide stop one step"],
   ["R / Shift+R", "Sell or cover 1/2 / 1/4"], ["A+R", "Close the focused ticker"],
   ["Ctrl+1 / 2 / 3, Shift+click", "Target at 1R / 2R / 3R / clicked price"], ["V", "Cycle target size"],
-  ["Esc", "Clear level, cancel unfilled entry, clear targets (never stops)"],
+  ["T, click, level, entry key", "Conditional entry: fires when price trades through the trigger"],
+  ["Esc", "Clear level, cancel unfilled entry, clear targets, disarm triggers (never stops)"],
   ["Ctrl+X / Ctrl+Shift+X", "Panic: this ticker / every ticker"], ["F12", "Toggle this panel"],
 ];

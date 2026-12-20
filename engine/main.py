@@ -263,6 +263,14 @@ def handle_command(engine: Engine, msg: dict) -> dict:
             return {"ok": False, "error": "set the new risk level first"}
         err = engine.flip(sym, msg["price"])
         return {"ok": False, "error": err} if err else {"ok": True, "info": "flip: closing, then entering the other side"}
+    if c == "arm":
+        r = engine.arm(sym, Side(msg["side"]), Decimal(str(msg["trigger"])), bool(msg.get("big")))
+        if isinstance(r, Rejection):
+            return {"ok": False, "error": r.reason}
+        return {"ok": True, "info": f"armed {r.side.value} {'above' if r.direction > 0 else 'below'} {r.trigger}"}
+    if c == "disarm":
+        n = engine.disarm(sym, "trader")
+        return {"ok": True, "info": f"{n} disarmed"}
     if c == "panic":
         engine.panic(None if msg.get("all") else sym)
         return {"ok": True}
@@ -478,7 +486,27 @@ async def run_paper(cfg, symbol: str) -> None:
         except Exception:  # noqa: BLE001 - levels then start from when the app started
             log.exception("intraday history failed for %s", s)
 
+    from .slots import SlotManager
+    slots = SlotManager(broker, int(cfg.data.tbt_slots))
+    focus_order: list[str] = [symbol]                    # most recently focused first
+
+    async def slot_loop():
+        """Tick-by-tick slots: open positions, then the focused ticker, then the biggest watched movers."""
+        while True:
+            try:
+                pos = list(engine.trades) + [p for p in broker.positions() if p not in engine.trades]
+                others = sorted(tracker.watched, key=lambda w: -tracker.watched[w].max_pct)
+                added, removed = slots.update(pos, focus_order[:1], others)
+                if added or removed:
+                    log.info("tick-by-tick slots: %s", slots.assigned)
+            except Exception:  # noqa: BLE001
+                log.exception("slot update failed")
+            await asyncio.sleep(float(cfg.data.slot_refresh_s))
+
     def on_focus(s: str) -> None:
+        if s in focus_order:
+            focus_order.remove(s)
+        focus_order.insert(0, s)
         if s not in focused:
             focused.add(s)
             broker.subscribe(s)                          # quotes + tick-by-tick for a ticker you open
@@ -488,7 +516,7 @@ async def run_paper(cfg, symbol: str) -> None:
             asyncio.get_event_loop().create_task(load_daily(s))
 
     await asyncio.gather(ui_server(engine, [symbol], tracker, on_focus), guard_loop(engine, float(cfg.guard.interval_s)),
-                         scan_loop(), update_watch())
+                         scan_loop(), slot_loop(), update_watch())
 
 
 def main() -> None:

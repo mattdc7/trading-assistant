@@ -85,6 +85,8 @@ class Quote:
     bid: Decimal
     ask: Decimal
     ts: float = 0.0
+    bid_size: int = 0          # shares at the bid/ask (for the per-second quote imbalance, SPEC §9)
+    ask_size: int = 0
 
     @property
     def spread(self) -> Decimal:

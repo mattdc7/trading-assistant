@@ -321,6 +321,9 @@ class SimBroker(BrokerAdapter):
     def overnight_eligible(self, symbol: str) -> bool:
         return symbol in self.overnight_ok
 
+    def has_tick_by_tick(self, symbol: str) -> bool:
+        return symbol not in getattr(self, "no_tbt", set())   # tests can take a slot away
+
     def stop_orders(self, symbol: str) -> list[BrokerOrder]:
         return [so.order for so in self.orders.values()
                 if so.order.spec.symbol == symbol and so.order.status.live]

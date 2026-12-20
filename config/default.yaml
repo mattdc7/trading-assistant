@@ -91,6 +91,28 @@ halts:                            # LULD (confirmed with the trader 2026-12-16);
   limit_state_pause_s: 15         # at a band this long -> 5-minute trading pause
   pause_s: 300
 
+gates:                            # SPEC §5.3
+  # block = spec rule (front-side shorts refused unless parabolic + weakness + level at/above the high +
+  # tick-by-tick slot); warn = allowed with a warning; off = no gate
+  front_side_short: block
+
+signals:                          # SPEC §2 short-setup terms (tuned later by the adaptive tuner, Phase 6)
+  hod_test_pullback: 0.03         # pull back at least 3% from the high...
+  hod_test_near: 0.01             # ...return to within 1% of it...
+  hod_test_fail_drop: 0.01        # ...then a lower 5-sec high and a 1% drop from the retest high = failed
+  parabolic_up_pct: 0.10          # 1-min candle up 10% from the previous close
+  parabolic_range_mult: 3         # or range 3x today's average 1-min range
+  parabolic_run_pct: 0.25         # or up 25% over the last 3-5 candles
+  weakness_min_s: 10              # PLACEHOLDER
+  weakness_min_trades: 20         # PLACEHOLDER
+  weakness_max_s: 300             # PLACEHOLDER
+  weakness_sell_share: 0.60       # PLACEHOLDER
+  weakness_lower_highs: 2         # PLACEHOLDER
+
+data:                             # SPEC §9, §12
+  tbt_slots: 3                    # tick-by-tick tickers at once [VERIFY for this account, §16 test 7]
+  slot_refresh_s: 2
+
 keys:
   debounce_ms: 150                # PLACEHOLDER
 

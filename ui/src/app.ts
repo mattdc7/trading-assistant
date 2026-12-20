@@ -559,6 +559,8 @@ class App {
   symbol = "";
   views: ChartView[] = [];
   snap: Snapshot = null;
+  armMode: "trigger" | "entry" | null = null;     // T pressed: waiting for the trigger click, then the entry key
+  pendingTrigger: number | null = null;
   keys = new KeyRouter(150);
   msgId = 0;
   updateAvailable = false;
@@ -622,7 +624,13 @@ class App {
 
   act(a: Action) {
     switch (a.kind) {
-      case "enter": return this.send("enter", { side: a.side, big: a.big });
+      case "enter":
+        if (this.armMode === "entry" && this.pendingTrigger != null) {
+          const trigger = this.pendingTrigger;
+          this.armMode = null; this.pendingTrigger = null;
+          return this.send("arm", { side: a.side, big: a.big, trigger });
+        }
+        return this.send("enter", { side: a.side, big: a.big });
       case "exit_full": return this.send("exit_full");
       case "exit_partial": return this.send("exit_partial", { fraction: a.fraction });
       case "level_key": return this.send("level_key", { key: a.key });
@@ -632,12 +640,16 @@ class App {
       case "stop": return this.send("stop", { which: a.which });
       case "target": return this.send("target", { r: a.r });
       case "target_size": return this.send("target_size");
-      case "escape": return this.send("escape");
+      case "escape":
+        if (this.armMode) { this.armMode = null; this.pendingTrigger = null; this.toast("arming cancelled", "info"); }
+        return this.send("escape");
       case "panic": return this.send("panic", { all: a.all });
       case "help": return document.getElementById("help")!.classList.toggle("hidden");
       case "focus": return; // Phase 1 has one panel
       case "ticker_box": return this.openTickerBox();
-      case "arm_trigger": return this.toast("conditional entries: Phase 3", "info");
+      case "arm_trigger":
+        this.armMode = "trigger"; this.pendingTrigger = null;
+        return this.toast("Conditional entry: click the trigger price (a candle high/low or consolidation edge). Esc cancels", "info");
       case "tranche": return this.toast("tranches: Phase 2", "info");
     }
   }
@@ -791,6 +803,15 @@ class App {
 
   onChartClick(p: { price?: number; bar?: Bar; ctrl: boolean; shift: boolean }) {
     const last = this.snap?.market?.last;
+    if (this.armMode === "trigger" && p.price !== undefined && !p.shift) {
+      // T, then click: the trigger. Ctrl+click snaps it to that candle's high or low.
+      const px = p.ctrl && p.bar && last != null ? (p.bar.high > last ? p.bar.high : p.bar.low) : Math.round(p.price * 100) / 100;
+      this.pendingTrigger = px;
+      this.armMode = "entry";
+      if (this.snap) this.render(this.snap);
+      this.toast(`Trigger ${px.toFixed(2)}. Now set the risk level (click or Q/W/E/Z/X/C), then press the entry key`, "info");
+      return;
+    }
     if (!p.ctrl && !p.shift && p.price !== undefined && (this.flipMode || !this.snap?.position)) {
       // plain click before entry: risk level at the clicked price (drag it to adjust)
       this.send("level", { price: Math.round(p.price * 100) / 100 });
@@ -848,6 +869,15 @@ class App {
         }
         v.clearLines("pre:", pk);
       }
+      const ck = new Set<string>();
+      for (const c of s.conditionals || []) {
+        if (c.state !== "armed") continue;
+        const name = `cond:${c.id}`;
+        ck.add(name);
+        v.line(name, c.trigger, "#e040fb", `T ${c.side} ${c.direction} ${c.trigger.toFixed(2)}${c.level != null ? ` · risk ${c.level.toFixed(2)}` : ""}`, LineStyle.Dashed, 2);
+      }
+      if (this.pendingTrigger != null) { v.line("cond:new", this.pendingTrigger, "#e040fb", "trigger (press entry key)", LineStyle.Dotted, 2); ck.add("cond:new"); }
+      v.clearLines("cond:", ck);
       v.clearLines("R:", keep);
       v.clearLines("ord:", keep);
     }
@@ -877,6 +907,7 @@ class App {
       ${this.sharesBox(s)}
       <div class="quote"><span>Last <b>${f2(m.last)}</b></span><span>Bid <b>${f2(m.bid)}</b></span><span>Ask <b>${f2(m.ask)}</b></span><span>Spread <b>${f2(spread)}</b></span></div>
       <div class="row">${s.halt ? `Halt band <b class="band">${f2(s.halt.lower)} – ${f2(s.halt.upper)}</b> (${s.halt.label})` : "No halt band this session"}${s.tight_band ? ' <span class="tight">closed &gt; $3: tight band</span>' : ""}</div>
+      ${this.signalsRow(s)}
       <div class="row muted">PM ${f2(m.pm_high)}/${f2(m.pm_low)} · HOD/LOD ${f2(m.hod)}/${f2(m.lod)} · AH ${f2(m.ah_high)}/${f2(m.ah_low)} · VWAP ${f2(m.vwap)}</div>
       ${p ? `<div class="row">Stop <b>${f2(p.stop)}</b> · R/sh ${f2(p.r)} · open R ${p.open_r == null ? "—" : p.open_r.toFixed(2)} · unreal $${f2(p.unrealized)} · real $${f2(p.realized)}</div>
         <div class="row">${p.no_auto_target ? '<b class="warn">Auto exit OFF</b> (Shift+V turns it on)' : `Target ${f2(p.target)} (${fmtSize(p.target_size)})`}${p.exit_all ? " · <b>EXITING</b>" : ""} · costs $${f2(p.costs)}</div>`
@@ -886,6 +917,23 @@ class App {
     const go = document.getElementById("flipgo"), no = document.getElementById("flipno");
     if (go) go.onclick = () => this.confirmFlip();
     if (no) no.onclick = () => this.cancelFlip();
+  }
+
+  /** Short setup and order flow at a glance (SPEC §2, §5.3, §9). */
+  signalsRow(s: Snapshot): string {
+    const g = s.signals;
+    if (!g) return "";
+    const k = (n: number | null | undefined) => (n == null ? "—" : Math.abs(n) >= 1000 ? `${(n / 1000).toFixed(1)}k` : `${n}`);
+    const sgn = (n: number | null | undefined) => (n == null ? "" : n > 0 ? "up" : n < 0 ? "down" : "");
+    const fl = g.flow || {};
+    const test = g.hod_test === "retest" ? `retest ${g.retest_high?.toFixed(2) ?? ""}` : g.hod_test === "wait_pullback" ? "no pullback yet"
+      : g.hod_test === "pulled" ? "pulled back" : g.hod_test === "failed" ? "FAILED" : "—";
+    const weak = g.weakness ? `<b class="down">weakness ✓</b>` : g.weakness_expired ? "weakness: window over"
+      : g.sell_share != null ? `sell ${(g.sell_share * 100).toFixed(0)}% (${g.weak_trades} tr)` : "weakness —";
+    const run = s.run ? ` · run day ${s.run.day} ${s.run.run_pct >= 0 ? "+" : ""}${(s.run.run_pct * 100).toFixed(0)}%${s.run.warning ? ` <b class="warn">${s.run.warning}</b>` : ""}` : "";
+    return `<div class="row sig"><b class="${g.side === "back" ? "up" : "warn"}">${g.side === "back" ? "BACK side" : "FRONT side"}</b> · HOD test ${test}
+      · ${g.parabolic ? `<b class="warn" title="${g.parabolic}">parabolic</b>` : "not parabolic"} · ${weak}${g.tbt ? "" : ' · <b class="warn">no tick-by-tick</b>'}</div>
+      <div class="row sig muted">Δ1m <b class="${sgn(fl.delta_1m)}">${k(fl.delta_1m)}</b> · Δ5m <b class="${sgn(fl.delta_5m)}">${k(fl.delta_5m)}</b> · cumΔ <b class="${sgn(fl.cum_delta)}">${k(fl.cum_delta)}</b>${fl.absorption ? ` · ${fl.absorption}` : ""}${fl.poc != null ? ` · POC ${fl.poc.toFixed(2)}` : ""}${run}</div>`;
   }
 
   startFlip() {
@@ -1037,7 +1085,7 @@ const KEYS: Record<string, KeyDef> = {
   W: { kind: "level", acts: [["Risk PMH", "W", lvl("W")]] },
   E: { kind: "level", acts: [["Risk 1m H", "E", lvl("E")], ["Risk now H", "Shift+E", lvl("EN")]] },
   R: { kind: "exit", acts: [["Sell ½", "R", { kind: "exit_partial", fraction: 0.5 }], ["Sell ¼", "Shift+R", { kind: "exit_partial", fraction: 0.25 }], ["Close", "A+R", { kind: "exit_full" }]] },
-  T: { kind: "none", acts: [] },
+  T: { kind: "entry", acts: [["Arm trigger", "T", { kind: "arm_trigger" }]] },
   A: { kind: "mod", acts: [] },
   S: { kind: "entry", acts: [["Short", "A+S", { kind: "enter", side: "short", big: false }], ["Big short", "Shift+S", { kind: "enter", side: "short", big: true }]] },
   D: { kind: "none", acts: [] },

@@ -168,13 +168,35 @@ class IBKRPaperAdapter(BrokerAdapter):
             self._contracts[symbol] = Stock(symbol, "SMART", "USD")
         return self._contracts[symbol]
 
-    def subscribe(self, symbol: str, tick_by_tick: bool = True) -> None:
+    def subscribe(self, symbol: str, tick_by_tick: bool = False) -> None:
+        """Quotes and last sale. Tick-by-tick is handed out by the slot manager (set_tick_by_tick), because
+        IBKR limits how many tickers can stream it at once."""
         c = self.contract(symbol)
         if symbol not in self._tickers:
             self._tickers[symbol] = self.ib.reqMktData(c, genericTickList="236")   # 236 = shortable shares
         if tick_by_tick and symbol not in self._tbt:
-            self.ib.reqTickByTickData(c, "AllLast")       # [VERIFY] slot limit for this account
+            self.ib.reqTickByTickData(c, "AllLast")
             self._tbt.add(symbol)
+
+    def set_tick_by_tick(self, symbols) -> None:
+        """Stream tick-by-tick trades for exactly these symbols (SPEC §9 slots). [VERIFY limit, §16 test 7]"""
+        want = set(symbols)
+        for s in list(self._tbt - want):
+            try:
+                self.ib.cancelTickByTickData(self.contract(s), "AllLast")
+            except Exception:  # noqa: BLE001
+                log.exception("cancel tick-by-tick failed for %s", s)
+            self._tbt.discard(s)
+        for s in sorted(want - self._tbt):
+            self.subscribe(s)
+            try:
+                self.ib.reqTickByTickData(self.contract(s), "AllLast")
+                self._tbt.add(s)
+            except Exception:  # noqa: BLE001 - over the account's limit: the ticker stays without a slot
+                log.exception("tick-by-tick request failed for %s", s)
+
+    def has_tick_by_tick(self, symbol: str) -> bool:
+        return symbol in self._tbt
 
     # ---------------------------------------------------------- Level 2 and history
     def subscribe_depth(self, symbol: str) -> None:
@@ -268,7 +290,9 @@ class IBKRPaperAdapter(BrokerAdapter):
                     self._halted[sym] = halted
                     self._emit(HaltEvent(sym, halted, "LULD volatility pause" if h == 2 else "halted" if halted else ""))
             if t.bid and t.ask and t.bid > 0 and t.ask > 0:
-                self._emit(QuoteEvent(sym, Quote(D(t.bid), D(t.ask), t.time.timestamp() if t.time else 0.0)))
+                bs, as_ = getattr(t, "bidSize", 0), getattr(t, "askSize", 0)
+                self._emit(QuoteEvent(sym, Quote(D(t.bid), D(t.ask), t.time.timestamp() if t.time else 0.0,
+                                                 int(bs) if bs and bs == bs else 0, int(as_) if as_ and as_ == as_ else 0)))
             if sym in self._tbt:
                 for tbt in (t.tickByTicks or []):
                     if hasattr(tbt, "price") and hasattr(tbt, "size"):

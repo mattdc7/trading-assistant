@@ -28,7 +28,8 @@ class Clock:
 
 @pytest.fixture
 def cfg():
-    return load_config(overrides={"guard": {"confirm_checks": 1, "confirm_s": 0}})
+    # The front-side short gate (SPEC §5.3) has its own tests; elsewhere shorts are tested without it.
+    return load_config(overrides={"guard": {"confirm_checks": 1, "confirm_s": 0}, "gates": {"front_side_short": "off"}})
 
 
 @pytest.fixture

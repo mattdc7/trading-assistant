@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 
 from ..models import ZERO, D, Quote
+from ..orderflow import OrderFlow
+from ..signals import MicroSignals, parabolic
 from ..sessions import Session, SessionClock
 
 
@@ -92,10 +94,16 @@ class TickerState:
         self.session: Session | None = None
         self.tape: deque = deque(maxlen=80)          # time & sales: (ts, price, size, side) newest last
         self.daily: list[dict] = []                  # daily bars before today (history from the broker)
+        self.cfg = cfg
+        self.flow = OrderFlow()                      # order-flow values (SPEC §9)
+        self.micro = MicroSignals(cfg)               # failed HOD test, weakness (SPEC §2)
+        self.completed: list = []
+        self.run = None                              # multi-day run state (engine/runs.py)
 
     # ---- inputs -------------------------------------------------------
     def on_quote(self, q: Quote) -> None:
         self.quote = q
+        self.flow.on_quote(q)
 
     def on_trade(self, ts: float, price, size: int) -> None:
         price = D(price)
@@ -108,6 +116,10 @@ class TickerState:
         q = self.quote
         side = "" if q is None else ("buy" if price >= q.ask else "sell" if price <= q.bid else "mid")
         self.tape.append((ts, float(price), int(size), side))
+        anchor0 = self.clock.session_anchor(ts)
+        if self.flow.anchor != anchor0:
+            self.flow.reset_session(anchor0)
+        flow_side = self.flow.on_trade(ts, price, size)
         if sess is Session.PRE:
             self.pm_high = price if self.pm_high is None else max(self.pm_high, price)
             self.pm_low = price if self.pm_low is None else min(self.pm_low, price)
@@ -130,6 +142,18 @@ class TickerState:
         self.last_trade_ts = ts
         self.completed = [(tf, b) for tf, b in (("5s", self.bars_5s.on_trade(ts, price, size)),
                                                 ("1m", self.bars_1m.on_trade(ts, price, size))) if b is not None]
+        for tf, b in self.completed:
+            self.micro.on_bar(tf, b, price, ts)
+        self.micro.on_trade(ts, price, int(size), flow_side, self.reference_high)
+
+    def parabolic(self) -> str | None:
+        """Why the latest 1-min candle (forming, else the last completed) is parabolic (SPEC §2)."""
+        today = [b for b in self.bars_1m.bars if self.day is None or self.clock.to_et(b.t).date() == self.day]
+        cur = self.bars_1m.current
+        why = parabolic(today, cur, self.cfg) if cur is not None else None
+        if why is None and today:
+            why = parabolic(today[:-1], today[-1], self.cfg)
+        return why
 
     def seed_history(self, bars: list) -> int:
         """Today's 1-minute history from the broker [(start_ts, o, h, l, c, volume)], so PM high/low, HOD/LOD,

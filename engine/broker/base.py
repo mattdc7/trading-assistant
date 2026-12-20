@@ -129,3 +129,10 @@ class BrokerAdapter(ABC):
 
     def overnight_eligible(self, symbol: str) -> bool:      # SPEC §5.4a
         return False
+
+    # Tick-by-tick slots (SPEC §9). A broker that streams every trade (the simulator) has a slot for all.
+    def has_tick_by_tick(self, symbol: str) -> bool:
+        return True
+
+    def set_tick_by_tick(self, symbols) -> None:
+        return None

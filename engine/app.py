@@ -60,6 +60,12 @@ class Trade:
     exit_qty: int = 0
     exit_value: Decimal = ZERO          # sum of exit price x shares, for the average exit price
     no_auto_target: bool = False        # trader turned the automatic 5R exit off for this trade
+    setup: str = ""                     # journal setup tag: long, back-side short, front-side short, + conditional
+    entry_cap: Decimal | None = None    # the entry order's limit (cap)
+    entry_mid: Decimal | None = None    # quote midpoint when the entry was sent (slippage reference)
+    stop_moves: list = field(default_factory=list)   # [ts, price, why]
+    mfe: Decimal = ZERO                 # best move in the trade's favour, $/share from the average entry
+    mae: Decimal = ZERO                 # worst move against it, $/share (a positive number)
 
     def to_json(self) -> dict:
         d = asdict(self)
@@ -69,10 +75,32 @@ class Trade:
     @classmethod
     def from_json(cls, d: dict) -> "Trade":
         dec = {"risk_level", "stop_price", "avg", "r", "realized", "target_r", "target_price", "target_size",
-               "costs", "exit_value"}
+               "costs", "exit_value", "entry_cap", "entry_mid", "mfe", "mae"}
         kw = {k: (D(v) if k in dec and v is not None else v) for k, v in d.items()}
         kw["side"] = Side(kw["side"])
-        return cls(**kw)
+        known = set(cls.__dataclass_fields__)
+        return cls(**{k: v for k, v in kw.items() if k in known})
+
+
+@dataclass
+class Conditional:
+    """A conditional entry (SPEC §5.4): one-shot, fires when price trades through `trigger`."""
+    cid: int
+    symbol: str
+    side: Side
+    big: bool
+    trigger: Decimal
+    direction: int                      # +1 fires on a print above the trigger, -1 on a print below it
+    level: Decimal | None               # risk level chosen when it was armed (None = automatic level)
+    armed_ts: float
+    state: str = "armed"                # armed | fired | expired | cancelled | blocked
+    trade_id: str | None = None
+    note: str = ""
+
+    def to_json(self) -> dict:
+        return {"id": self.cid, "side": self.side.value, "big": self.big, "trigger": float(self.trigger),
+                "level": None if self.level is None else float(self.level), "state": self.state,
+                "direction": "above" if self.direction > 0 else "below"}
 
 
 @dataclass
@@ -102,6 +130,16 @@ class EngineStore:
         self.db.execute("CREATE TABLE IF NOT EXISTS trades (trade_id TEXT PRIMARY KEY, symbol TEXT, "
                         "closed INTEGER, body TEXT)")
         self.db.execute("CREATE TABLE IF NOT EXISTS events (ts REAL, symbol TEXT, kind TEXT, body TEXT)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS journal (trade_id TEXT PRIMARY KEY, ts REAL, symbol TEXT, "
+                        "setup TEXT, body TEXT)")
+
+    def journal(self, row: dict) -> None:
+        self.db.execute("INSERT OR REPLACE INTO journal VALUES (?,?,?,?,?)",
+                        (row["trade_id"], row["ts"], row["symbol"], row.get("setup", ""), json.dumps(row, default=str)))
+
+    def journal_rows(self, since: float = 0) -> list[dict]:
+        return [json.loads(b) for (b,) in self.db.execute("SELECT body FROM journal WHERE ts >= ? ORDER BY ts",
+                                                          (since,)).fetchall()]
 
     def save_trade(self, t: Trade) -> None:
         self.db.execute("INSERT INTO trades VALUES (?,?,?,?) ON CONFLICT(trade_id) DO UPDATE SET "
@@ -148,6 +186,11 @@ class Engine:
         self.halted: dict[str, str] = {}             # symbol -> reason, from the broker's halt status
         self.pending_flip: dict[str, tuple] = {}     # symbol -> (new side, risk level, big)
         self.trade_hooks: list[Callable] = []       # (symbol, ts, price), e.g. the mover tracker
+        self.signal_hooks: list[Callable] = []      # (symbol, ts, kind, detail): micro signals for the signal log
+        self.close_hooks: list[Callable] = []       # (journal row) when a trade closes
+        self.conditionals: dict[str, list[Conditional]] = {}
+        self._cid = itertools.count(1)
+        self._cond_cancel_day: dt.date | None = None
         self._depth = 0                     # >0 while handling an event or talking to the broker
         broker.set_listener(self.on_event)
 
@@ -234,9 +277,21 @@ class Engine:
                 self._u(sym).limit_since = None
         elif isinstance(ev, TradeEvent):
             sym = ev.symbol
-            self._m(sym).on_trade(ev.ts, ev.price, ev.size)
+            m = self._m(sym)
+            m.on_trade(ev.ts, ev.price, ev.size)
+            for ts_, kind, detail in m.micro.drain():
+                if kind == "hod_test_failed":
+                    self.alert("info", sym, f"failed HOD test of {detail['high']}: back side")
+                for hook in self.signal_hooks:
+                    hook(sym, ts_, kind, detail)
             for hook in self.trade_hooks:
                 hook(sym, ev.ts, ev.price)
+            tr = self.trades.get(sym)
+            if tr is not None and tr.held > 0:
+                move = tr.side.sign * (D(ev.price) - tr.avg)
+                tr.mfe = max(tr.mfe, move)
+                tr.mae = max(tr.mae, -move)
+            self._check_conditionals(sym, D(ev.price))
         elif isinstance(ev, OrderUpdate):
             sym = ev.order.spec.symbol
             self._on_order_update(ev)
@@ -368,11 +423,19 @@ class Engine:
         self.risk.set_open_risk(sym, ZERO)
         exit_avg = (tr.exit_value / tr.exit_qty) if tr.exit_qty else None
         net = tr.realized - tr.costs
-        self.journal.append({"symbol": sym, "side": tr.side.value, "shares": tr.entry_filled,
-                             "avg": str(tr.avg), "exit_avg": None if exit_avg is None else str(exit_avg),
-                             "risk_level": str(tr.risk_level), "r": str(tr.r),
-                             "realized": str(tr.realized), "costs": str(tr.costs), "net": str(net),
-                             "reason": tr.exit_reason, "ts": self.now()})
+        row = {"symbol": sym, "side": tr.side.value, "shares": tr.entry_filled,
+               "avg": str(tr.avg), "exit_avg": None if exit_avg is None else str(exit_avg),
+               "risk_level": str(tr.risk_level), "r": str(tr.r),
+               "realized": str(tr.realized), "costs": str(tr.costs), "net": str(net),
+               "reason": tr.exit_reason, "ts": self.now()}
+        row.update(journal_extra(tr, exit_avg, net))
+        self.journal.append(row)
+        self.store.journal(row)
+        for c in self.conditionals.get(sym, []):
+            if c.trade_id == tr.trade_id and c.state == "fired":
+                c.state = "expired"                  # SPEC §5.4: expires once its position is fully exited
+        for hook in self.close_hooks:
+            hook(row)
         ex = "—" if exit_avg is None else f"{exit_avg:.4f}".rstrip("0").rstrip(".")
         if exit_avg is not None and len(ex.split(".")[-1]) < 2:
             ex = f"{exit_avg:.2f}"
@@ -599,15 +662,54 @@ class Engine:
         if tr is not None and tr.held > 0 and tr.side is side:
             add_to = (tr.stop_price, tr.held, tr.avg)
             big = tr.big                                 # an add uses that trade's risk amount
-        return plan_entry(cfg=self.cfg, symbol=sym, side=side, big=big, quote=m.quote, add_to=add_to,
-                          trader_level=u.trader_level, ref_high=m.auto_high, ref_low=m.auto_low,
-                          risk=self.risk, today=self.today(), buying_power=bp,
-                          entry_pending=bool(self._l(sym).entry_orders()), guard_blocked=u.guard_block,
-                          shortable_shares=self.broker.shortable_shares(sym) if side is Side.SHORT else None,
-                          halt_bands=m.halt_bands(self.now()),
-                          connected=self.ready and self.broker.connected)
+        p = plan_entry(cfg=self.cfg, symbol=sym, side=side, big=big, quote=m.quote, add_to=add_to,
+                       trader_level=u.trader_level, ref_high=m.auto_high, ref_low=m.auto_low,
+                       risk=self.risk, today=self.today(), buying_power=bp,
+                       entry_pending=bool(self._l(sym).entry_orders()), guard_blocked=u.guard_block,
+                       shortable_shares=self.broker.shortable_shares(sym) if side is Side.SHORT else None,
+                       halt_bands=m.halt_bands(self.now()),
+                       connected=self.ready and self.broker.connected)
+        if isinstance(p, EntryPreview) and side is Side.SHORT and add_to is None:
+            why = self.short_gate(sym, p.risk_level)
+            if isinstance(why, Rejection):
+                return why
+            if why:
+                p.warnings.append(why)
+        return p
 
-    def enter(self, sym: str, side: Side, big: bool = False):
+    def setup_tag(self, sym: str, side: Side) -> str:
+        if side is Side.LONG:
+            return "long"
+        return "back-side short" if self._m(sym).micro.back_side else "front-side short"
+
+    def short_gate(self, sym: str, level: Decimal):
+        """SPEC §5.3 front-side short gate. Back side (after a failed test of the reference high): allowed.
+        Front side: blocked, unless the latest 1-min candle is parabolic, weakness after the new HOD is
+        confirmed, the risk level is at or above the reference high, and the ticker has a tick-by-tick slot.
+        Returns a Rejection, a warning string, or "" (nothing to say)."""
+        mode = str(self.cfg.get("gates", {}).get("front_side_short", "block"))
+        m = self._m(sym)
+        if mode == "off" or m.micro.back_side:
+            return ""
+        missing = []
+        para = m.parabolic()
+        if not para:
+            missing.append("no parabolic 1-min candle")
+        if not m.micro.weak.confirmed:
+            missing.append("weakness after the new HOD not confirmed")
+        rh = m.reference_high
+        if rh is None or level < rh:
+            missing.append(f"risk level must be at or above the reference high{'' if rh is None else f' {rh}'}")
+        if not self.broker.has_tick_by_tick(sym):
+            missing.append("no tick-by-tick slot on this ticker")
+        if not missing:
+            return f"FRONT-SIDE short allowed: {para}, weakness confirmed"
+        text = "front-side short (HOD test hasn't failed): " + "; ".join(missing)
+        if mode == "warn":
+            return "WARNING " + text
+        return Rejection(text)
+
+    def enter(self, sym: str, side: Side, big: bool = False, setup_extra: str = ""):
         """Entry key (SPEC §5.1). Returns the EntryPreview that was sent, or a Rejection."""
         if self._l(sym).entry_orders():
             return Rejection("an entry is already pending on this ticker")
@@ -632,6 +734,9 @@ class Engine:
             tid = f"{sym}-{int(self.now())}-{next(self._ids)}"
             tr = Trade(tid, sym, side, p.risk_level, p.risk_level, big=big, opened_ts=self.now())
             tr.target_size = self._u(sym).target_size
+            tr.setup = self.setup_tag(sym, side) + (f", {setup_extra}" if setup_extra else "")
+            q0 = self._m(sym).quote
+            tr.entry_cap, tr.entry_mid = p.cap, (q0.mid if q0 else None)
             self.trades[sym] = tr
         else:
             p.warnings.append(f"adding {p.shares} to {tr.held} at stop {tr.stop_price}")
@@ -754,6 +859,7 @@ class Engine:
         if main is None or main.busy:
             return "stop busy: try again"
         tr.stop_price = price
+        tr.stop_moves.append([self.now(), str(price)])
         self._modify(main, _replace(main.spec, stop=price, limit=self._spread_limit(tr.side, price, q)))
         self._save(tr)
         self._update_open_risk(sym)
@@ -812,8 +918,10 @@ class Engine:
         return u.target_size
 
     def escape(self, sym: str) -> None:
-        """Esc: clear risk level, cancel an unfilled entry, clear targets. Never touches stops or positions."""
+        """Esc: clear risk level, cancel an unfilled entry, clear targets, disarm conditional entries.
+        Never touches stops or positions."""
         self._u(sym).trader_level = None
+        self.disarm(sym, "Esc")
         if self.pending_flip.pop(sym, None):
             self.alert("info", sym, "flip cancelled: the close continues, no new entry")
         for o in self._l(sym).entry_orders():
@@ -830,6 +938,7 @@ class Engine:
         for s in syms:
             self._u(s).trader_level = None
             self.pending_flip.pop(s, None)
+            self.disarm(s, "panic")
             self.full_exit(s, reason="panic")
             for o in self._l(s).entry_orders():
                 if not o.cancel_sent:
@@ -837,10 +946,85 @@ class Engine:
             self.alert("warn", s, "PANIC: flattening and cancelling all orders")
         self._notify(sym)
 
+    # ------------------------------------------------------------------ conditional entries (SPEC §5.4)
+    def arm(self, sym: str, side: Side, trigger, big: bool = False) -> Conditional | Rejection:
+        """T, click the trigger, set the risk level, press the entry key. The risk level is the one set now
+        (or the automatic level near HOD/LOD, worked out when it fires)."""
+        if not self.clock.conditional_entries_allowed(self.now()):
+            return Rejection("conditional entries can't be armed or fire between 20:00 and 4:00")
+        trigger = D(trigger)
+        m = self._m(sym)
+        last = m.last if m.last is not None else (m.quote.mid if m.quote else None)
+        if last is None:
+            return Rejection("no price yet")
+        if trigger == last:
+            direction = side.sign
+        else:
+            direction = 1 if trigger > last else -1
+        level = self._u(sym).trader_level
+        if level is not None:
+            if side is Side.LONG and level >= trigger:
+                return Rejection(f"a long's risk level must be below the trigger {trigger}")
+            if side is Side.SHORT and level <= trigger:
+                return Rejection(f"a short's risk level must be above the trigger {trigger}")
+        c = Conditional(next(self._cid), sym, side, big, trigger, direction, level, self.now())
+        self.conditionals.setdefault(sym, []).append(c)
+        self._u(sym).trader_level = None
+        self.store.log(self.now(), sym, "arm", c.to_json())
+        self.alert("info", sym, f"armed: {'big ' if big else ''}{side.value} when price trades "
+                                f"{'above' if direction > 0 else 'below'} {trigger}"
+                                f"{'' if level is None else f', risk level {level}'}")
+        self._notify(sym)
+        return c
+
+    def disarm(self, sym: str, why: str = "trader") -> int:
+        n = 0
+        for c in self.conditionals.get(sym, []):
+            if c.state == "armed":
+                c.state, c.note = "cancelled", why
+                n += 1
+        if n:
+            self.alert("info", sym, f"{n} conditional entr{'y' if n == 1 else 'ies'} disarmed ({why})")
+        return n
+
+    def _check_conditionals(self, sym: str, price: Decimal) -> None:
+        lst = self.conditionals.get(sym)
+        if not lst or not self.clock.conditional_entries_allowed(self.now()):
+            return
+        for c in lst:
+            if c.state != "armed":
+                continue
+            if not ((c.direction > 0 and price > c.trigger) or (c.direction < 0 and price < c.trigger)):
+                continue
+            u = self._u(sym)
+            saved = u.trader_level
+            u.trader_level = c.level
+            r = self.enter(sym, c.side, c.big, setup_extra="conditional")
+            if isinstance(r, Rejection):
+                u.trader_level = saved
+                c.state, c.note = "blocked", r.reason
+                self.alert("warn", sym, f"conditional entry at {c.trigger} did not fire: {r.reason}")
+            else:
+                c.state = "fired"
+                tr = self.trades.get(sym)
+                c.trade_id = tr.trade_id if tr else None
+                u.trader_level = saved if saved != c.level else None
+                self.alert("info", sym, f"conditional entry fired at {c.trigger}: {c.side.value} {r.shares}")
+            self.store.log(self.now(), sym, "conditional", c.to_json())
+
+    def _cancel_conditionals_overnight(self) -> None:
+        """At 20:00 every conditional entry that hasn't fired is cancelled; nothing carries to the next day."""
+        if self.clock.conditional_entries_allowed(self.now()):
+            return
+        for sym in list(self.conditionals):
+            self.disarm(sym, "20:00: conditional entries end for the day")
+            self.conditionals[sym] = [c for c in self.conditionals[sym] if c.state == "fired"]
+
     # ------------------------------------------------------------------ Position Guard (SPEC §6.9)
     def tick(self) -> None:
         if self._queue:
             self._drain()
+        self._cancel_conditionals_overnight()
         for sym in set(self.ledgers) | set(self.trades) | set(self.broker.positions()):
             self.guard_check(sym)
         self._notify(None)
@@ -1053,6 +1237,10 @@ class Engine:
                "limit_state": None if not u.limit_side else {"side": u.limit_side,
                                                              "secs": round(self.now() - (u.limit_since or self.now()))},
                "trades": self.journal[-8:],
+               "conditionals": [c.to_json() for c in self.conditionals.get(sym, []) if c.state in ("armed", "fired")],
+               "signals": {**m.micro.snapshot(), "parabolic": m.parabolic(), "tbt": self.broker.has_tick_by_tick(sym),
+                           "flow": m.flow.summary(self.now())},
+               "run": m.run,
                "orders": [{"id": o.order_id, "role": o.role.value, "origin": o.origin, "qty": o.remaining,
                            "stop": f(o.spec.stop), "limit": f(o.spec.limit), "status": o.status.value,
                            "busy": o.busy} for o in led.orders.values() if o.live]}
@@ -1066,7 +1254,7 @@ class Engine:
                 "stop": f(tr.stop_price), "r": f(tr.r), "realized": f(tr.realized), "unrealized": f(unreal),
                 "open_r": f(open_r), "target": f(tr.target_price), "target_size": float(tr.target_size),
                 "exit_all": tr.exit_all, "costs": f(tr.costs), "no_auto_target": tr.no_auto_target,
-                "entry_filled": tr.entry_filled,
+                "entry_filled": tr.entry_filled, "setup": tr.setup,
                 "r_lines": {f"{k}R": f(tr.avg + tr.side.sign * k * tr.r) for k in (1, 2, 3)} if tr.r else {},
             }
         sides = (Side.LONG, Side.SHORT) if not tr else (tr.side,)
@@ -1086,6 +1274,23 @@ class Engine:
 
 
 # ====================================================================== small helpers
+def journal_extra(tr: Trade, exit_avg, net: Decimal) -> dict:
+    """SPEC §12: setup tag, stop moves, slippage, costs and outcome labels for the journal."""
+    shares = tr.entry_filled or 0
+    risk_dollars = (tr.r or ZERO) * shares
+    r_mult = (tr.realized / risk_dollars) if risk_dollars else None
+    slip_mid = None if tr.entry_mid is None or not shares else tr.side.sign * (tr.avg - tr.entry_mid)
+    label = "scratch" if r_mult is None or abs(r_mult) < Decimal("0.1") else ("win" if r_mult > 0 else "loss")
+    f = lambda x: None if x is None else str(round(x, 4))
+    return {"trade_id": tr.trade_id, "setup": tr.setup, "opened_ts": tr.opened_ts, "big": tr.big,
+            "stop_moves": tr.stop_moves, "final_stop": str(tr.stop_price),
+            "entry_cap": f(tr.entry_cap), "entry_mid": f(tr.entry_mid), "slippage_vs_mid": f(slip_mid),
+            "r_multiple": f(r_mult), "mfe_r": f(tr.mfe / tr.r) if tr.r else None,
+            "mae_r": f(tr.mae / tr.r) if tr.r else None, "outcome": label,
+            "net_r": f(net / risk_dollars) if risk_dollars else None}
+
+
+
 def _replace(spec: OrderSpec, **kw) -> OrderSpec:
     d = dict(spec.__dict__)
     d.update(kw)
