@@ -139,6 +139,17 @@ class EngineStore:
                         "setup TEXT, body TEXT)")
         self.db.execute("CREATE TABLE IF NOT EXISTS executions (ts REAL, symbol TEXT, trade_id TEXT, role TEXT, "
                         "session TEXT, body TEXT)")
+        from .journal import ensure
+        ensure(self)
+
+    def set_thumb(self, trade_id: str, path: str) -> bool:
+        r = self.db.execute("SELECT body FROM journal WHERE trade_id=?", (trade_id,)).fetchone()
+        if not r:
+            return False
+        row = json.loads(r[0])
+        row["thumb"] = path
+        self.journal(row)
+        return True
 
     def execution(self, row: dict) -> None:
         self.db.execute("INSERT INTO executions VALUES (?,?,?,?,?,?)", (row["ts"], row["symbol"], row["trade_id"],
@@ -591,6 +602,9 @@ class Engine:
                "slip_r": g(slip / tr.r) if slip is not None and tr.r else None,
                "latency_s": round(latency, 3), "session": sess.value if sess else "",
                "minute_et": self.clock.to_et(self.now()).strftime("%H:%M"), "commission": str(f.commission)}
+        from .journal import reg_fees
+        sec, taf = reg_fees(f.action.value, f.qty, f.price, self.cfg)
+        row.update({"value": str(f.price * f.qty), "sec_est": str(sec), "finra_est": str(taf)})
         self.store.execution(row)
 
     def execution_stats(self, since: float = 0) -> dict:

@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Journal · Trading Assistant</title>
+<style>
+  body { margin: 0; background: #0b0e11; color: #c9d1d9; font: 13px system-ui, sans-serif; }
+  header { display: flex; align-items: center; gap: 8px; padding: 8px 12px; background: #11161c; border-bottom: 1px solid #1b2229; position: sticky; top: 0; z-index: 2; }
+  header h1 { font-size: 16px; margin: 0 12px 0 4px; color: #e6edf3; min-width: 170px; }
+  button { background: #21262d; color: #c9d1d9; border: 1px solid #30363d; border-radius: 4px; padding: 4px 10px; cursor: pointer; }
+  nav button.on { background: #1f6feb; border-color: #1f6feb; color: #fff; }
+  #status { margin-left: auto; color: #7d8590; }
+  main { padding: 10px 12px; }
+  .muted { color: #7d8590; } .up { color: #26a69a; } .down { color: #ef5350; }
+  table { border-collapse: collapse; }
+  .grid td, .grid th { border: 1px solid #30363d; padding: 4px 10px; text-align: center; min-width: 96px; }
+  .grid th { background: #161b22; font-style: italic; font-weight: 500; }
+  .grid th.corner { font-style: normal; }
+  .grid tr.dates td { background: #1b2229; font-weight: 600; }
+  .grid td.lbl { text-align: left; color: #8b949e; min-width: 80px; }
+  .grid td.day { cursor: pointer; height: 34px; } .grid td.day:hover { background: #1b2229; }
+  .grid td.out { color: #3d444d; } .grid td.wk { border-left: 3px solid #e6edf3; font-weight: 700; }
+  .blocks { display: flex; flex-wrap: wrap; gap: 18px; margin-top: 14px; }
+  .stats td { padding: 2px 8px; } .stats td.lbl { color: #8b949e; text-align: right; }
+  .costs { border: 2px solid #30363d; }
+  input.note { background: #0d1117; color: #e6edf3; border: 1px solid #30363d; border-radius: 3px; width: 90px; padding: 2px 4px; }
+  .scroll { overflow: auto; max-height: calc(100vh - 70px); }
+  .sheet { white-space: nowrap; font-size: 12px; }
+  .sheet th { position: sticky; top: 0; background: #2b3138; color: #e6edf3; padding: 4px 8px; border: 1px solid #3d444d; font-weight: 600; }
+  .sheet td { padding: 3px 8px; border: 1px solid #1f262d; text-align: right; }
+  .sheet td:nth-child(-n+3) { text-align: left; }
+  .sheet tr.tot td { font-weight: 700; background: #161b22; }
+  .sheet tr.dim td { color: #8b949e; }
+  .tk img { height: 36px; border: 1px solid #30363d; }
+</style>
+</head>
+<body>
+  <header>
+    <button id="prev">◀</button><h1 id="title">Journal</h1><button id="next">▶</button>
+    <nav><button data-tab="calendar">Calendar</button> <button data-tab="day">Day</button> <button data-tab="tickers">Tickers</button></nav>
+    <button id="refresh">Refresh</button><span id="status"></span>
+  </header>
+  <main id="body"></main>
+  <script src="dist/journal.js"></script>
+</body>
+</html>

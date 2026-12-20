@@ -170,12 +170,17 @@ ops:
   max_clock_skew_s: 1.0           # PLACEHOLDER
   min_system_drive_free_pct: 0.20
 
+fees:                             # regulatory fees on sales, for the journal's fee lines (estimates)
+  sec_per_million: 20.60          # SEC Section 31, from 2026-04-04 (sec.gov fee rate advisory 2026-2)
+  finra_taf_per_share: 0.000195   # FINRA TAF 2026, covered equity sales
+  finra_taf_max: 9.79             # per trade
+
 demo:
   halt_pause_s: 300               # the demo pauses like the exchange: 5 minutes
   commission_per_share: 0.005     # IBKR Pro Fixed: $0.005/share, min $1.00, max 1% of trade value
   commission_min: 1.00
   commission_max_pct: 0.01
-  finra_taf_per_share: 0.000166   # charged on sells
+  finra_taf_per_share: 0.000195   # charged on sells (FINRA TAF 2026, max $9.79)
   ticker: DEMO
   start_price: 4.00
   seed: 7

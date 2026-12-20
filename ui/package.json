@@ -5,7 +5,7 @@
   "description": "Desktop shell and charts for the Trading Assistant engine (SPEC §7)",
   "main": "electron/main.js",
   "scripts": {
-    "build": "esbuild src/app.ts --bundle --format=iife --target=chrome120 --outfile=dist/app.js",
+    "build": "esbuild src/app.ts --bundle --format=iife --target=chrome120 --outfile=dist/app.js && esbuild src/journal.ts --bundle --format=iife --target=chrome120 --outfile=dist/journal.js",
     "typecheck": "tsc --noEmit",
     "test": "esbuild src/keys.test.ts --bundle --platform=node --format=esm --outfile=dist/keys.test.mjs && node --test dist/keys.test.mjs",
     "start": "npm run build && electron ."

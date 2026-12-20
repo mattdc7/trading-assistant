@@ -271,6 +271,8 @@ def handle_command(engine: Engine, msg: dict) -> dict:
     if c == "disarm":
         n = engine.disarm(sym, "trader")
         return {"ok": True, "info": f"{n} disarmed"}
+    if c in ("session_trades", "journal_month", "journal_day", "ticker_log", "journal_note", "thumb"):
+        return journal_command(engine, c, msg)
     if c == "exec_stats":
         return {"ok": True, "stats": engine.execution_stats()}
     if c == "panic":
@@ -291,6 +293,19 @@ async def ui_server(engine: Engine, symbols: list[str], movers=None, on_focus=No
                                   "snapshot": engine.snapshot(s)}, default=str))
 
     async def handler(ws):
+        path = getattr(getattr(ws, "request", None), "path", "") or ""
+        if path.rstrip("/").endswith("/journal"):
+            # the journal window: commands only, no charts, no depth subscription, no pushed updates
+            async for raw in ws:
+                msg = json.loads(raw)
+                try:
+                    res = handle_command(engine, msg) if str(msg.get("cmd", "")) in JOURNAL_CMDS else \
+                        {"ok": False, "error": "the journal window can only read the journal"}
+                except Exception as e:  # noqa: BLE001
+                    log.exception("journal command failed")
+                    res = {"ok": False, "error": str(e)}
+                await ws.send(json.dumps({"type": "result", "cmd": msg.get("cmd"), "id": msg.get("id"), **res}, default=str))
+            return
         clients[ws] = symbols[0]
         engine.broker.subscribe_depth(symbols[0])
         try:
@@ -376,6 +391,65 @@ async def guard_loop(engine: Engine, interval: float) -> None:
         engine.tick()
 
 
+# ------------------------------------------------------------------ journal (trader request 2026-12-20)
+JOURNAL_CMDS = {"session_trades", "journal_month", "journal_day", "ticker_log", "journal_note", "exec_stats"}
+
+def journal_command(engine: Engine, c: str, msg: dict) -> dict:
+    import base64
+    import datetime as _dt
+    from pathlib import Path
+
+    from . import journal as J
+    clock = engine.clock
+    today = clock.to_et(engine.now()).date()
+    day = str(msg.get("day") or today.isoformat())
+    if c == "session_trades":
+        return {"ok": True, "symbol": msg["symbol"], "day": day,
+                "trades": J.session_trades(engine.store, clock, msg["symbol"], day)}
+    if c == "journal_day":
+        def live(s):
+            if day != today.isoformat():
+                return {}
+            m = engine._m(s)
+            tr = engine.trades.get(s)
+            return {"price": None if m.last is None else float(m.last),
+                    "prev_close": None if m.prev_close is None else float(m.prev_close),
+                    "open_trade": None if not tr or not tr.held else {"held": tr.held, "avg": float(tr.avg), "side": tr.side.value}}
+        acct = (engine.broker.account().accounts or [""])[0]
+        return {"ok": True, "day": day, "rows": J.day_rows(engine.store, clock, day, acct, live, engine.cfg)}
+    if c == "journal_month":
+        y, mo = int(msg.get("year") or today.year), int(msg.get("month") or today.month)
+        return {"ok": True, "month": J.month(engine.store, clock, y, mo)}
+    if c == "ticker_log":
+        return {"ok": True, "day": day, "rows": J.ticker_log(engine.store, clock, day)}
+    if c == "journal_note":
+        scope, key, field = str(msg["scope"]), str(msg["key"]), str(msg["field"])
+        if scope not in ("month", "ticker") or field not in ("x", "strategy", "data_software", "paid_interest", "borrows", "notes"):
+            return {"ok": False, "error": "unknown journal field"}
+        J.set_note(engine.store, scope, key, field, str(msg.get("value", ""))[:500])
+        return {"ok": True}
+    if c == "thumb":
+        # small chart picture per trade (SPEC §12: optional thumbnail), saved next to the database
+        data = str(msg.get("png", ""))
+        if not data.startswith("data:image/png;base64,") or len(data) > 2_000_000:
+            return {"ok": False, "error": "bad image"}
+        tid = "".join(ch for ch in str(msg.get("trade_id", "")) if ch.isalnum() or ch in "-_")
+        folder = Path("data") / "thumbs"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{tid}.png"
+        path.write_bytes(base64.b64decode(data.split(",", 1)[1]))
+        return {"ok": engine.store.set_thumb(tid, str(path))}
+    return {"ok": False, "error": c}
+
+
+def log_tickers(engine: Engine, intel, tracker, symbols) -> None:
+    from .journal import live_ticker_snapshot, save_ticker_log
+    day = engine.clock.to_et(engine.now()).date().isoformat()
+    for s_ in symbols:
+        if engine._m(s_).last is not None:
+            save_ticker_log(engine.store, day, s_, live_ticker_snapshot(engine, s_, intel, tracker))
+
+
 # ------------------------------------------------------------------ phases 4-5 wiring
 def build_intel(cfg, engine, tracker, *, demo: bool):
     """Recorder, SEC filings, Alpaca, macro alerts and scoring. Demo keeps everything in memory."""
@@ -435,6 +509,8 @@ async def intel_loop(cfg, engine, intel, tracker, symbols_fn) -> None:
         try:
             intel.recorder.maintenance()
             intel.record_mover_features()
+            log_tickers(engine, intel, tracker, list(dict.fromkeys(
+                list(intel.focus[:1]) + list(engine.trades) + list(tracker.watched if tracker else []))))
             now = time.time()
             syms = symbols_fn()
             if intel.filings is not None and now - last_sec >= float(cfg.sec.poll_s):
@@ -496,7 +572,7 @@ async def run_demo(cfg, symbol: str) -> None:
         # IBKR Pro Fixed: $0.005/share, min $1.00, max 1% of the trade value; FINRA TAF on sells
         c = min(max(D(d.commission_min), qty * D(d.commission_per_share)), qty * px * D(d.commission_max_pct))
         if action is Action.SELL:
-            c += min(qty * D(d.finra_taf_per_share), Decimal("8.30"))
+            c += min(qty * D(d.finra_taf_per_share), Decimal("9.79")) + qty * px * D("20.60") / D(1_000_000)   # FINRA TAF + SEC fee
         return c.quantize(Decimal("0.01"))
     broker.commission_model = ibkr_fixed
     broker.overnight_ok.add(symbol)                     # demo only: lets you try entries at any hour

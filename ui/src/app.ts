@@ -577,7 +577,8 @@ class App {
   symbol = "";
   views: ChartView[] = [];
   snap: Snapshot = null;
-  armMode: "trigger" | "entry" | null = null;     // T pressed: waiting for the trigger click, then the entry key
+  armMode: "trigger" | "entry" | null = null;
+  thumbed = new Set<string>();     // T pressed: waiting for the trigger click, then the entry key
   pendingTrigger: number | null = null;
   keys = new KeyRouter(150);
   msgId = 0;
@@ -618,6 +619,13 @@ class App {
     this.markTabs();
     document.getElementById("hud")!.addEventListener("click", (e) => {
       if ((e.target as HTMLElement).closest("#daypnl")) { this.showPnl = !this.showPnl; if (this.snap) this.renderHud(this.snap); }
+      if ((e.target as HTMLElement).closest("#sessbtn")) {
+        const box = document.getElementById("sesstrades")!;
+        if (!box.classList.contains("hidden")) box.classList.add("hidden");
+        else this.send("session_trades");
+      }
+      if ((e.target as HTMLElement).closest("#sessclose")) document.getElementById("sesstrades")!.classList.add("hidden");
+      if ((e.target as HTMLElement).closest("#jbtn")) window.open("journal.html", "journal");
     });
     const box = document.getElementById("tickerbox") as HTMLInputElement;
     box.addEventListener("keydown", (e) => {
@@ -705,6 +713,7 @@ class App {
       else if (m.info) this.toast(m.info, "info");
       else if (m.cmd === "enter") this.toast(`entry sent: ${m.shares} shares ${m.warnings?.join(", ") ?? ""}`, "info");
       else if (m.cmd === "target_size") this.toast(`target size ${fmtSize(m.size)}`, "info");
+      else if (m.cmd === "session_trades") this.renderSessionTrades(m);
     }
   }
 
@@ -927,7 +936,7 @@ class App {
     const ls = s.limit_state;
     document.getElementById("hud")!.innerHTML = `
       <div class="hudtop"><b class="sym">${m.symbol}</b><span class="muted">${m.session ?? ""}</span>
-        <span class="pctup ${m.pct_up == null ? "" : m.pct_up >= 0 ? "up" : "down"}" title="vs previous close">${m.pct_up == null ? "prev close ?" : `${m.pct_up >= 0 ? "+" : ""}${(m.pct_up * 100).toFixed(1)}%`}</span>${pnl}</div>
+        <span class="pctup ${m.pct_up == null ? "" : m.pct_up >= 0 ? "up" : "down"}" title="vs previous close">${m.pct_up == null ? "prev close ?" : `${m.pct_up >= 0 ? "+" : ""}${(m.pct_up * 100).toFixed(1)}%`}</span>${pnl}<button id="sessbtn" class="mini" title="This session's trades on ${m.symbol}">Trades</button><button id="jbtn" class="mini" title="Open the journal window">Journal</button></div>
       ${s.halted ? `<div class="haltnow">HALTED: ${s.halted}</div>` : ls ? `<div class="haltnow">LIMIT ${ls.side.toUpperCase()} ${ls.secs}s: a 5-minute pause follows at 15s</div>` : ""}
       ${this.sharesBox(s)}
       <div class="quote"><span>Last <b>${f2(m.last)}</b></span><span>Bid <b>${f2(m.bid)}</b></span><span>Ask <b>${f2(m.ask)}</b></span><span>Spread <b>${f2(spread)}</b></span></div>
@@ -1113,7 +1122,42 @@ class App {
     el.querySelectorAll<HTMLElement>(".mrow").forEach((tr) => (tr.onclick = () => this.focus(tr.dataset.sym!)));
   }
 
+  /** This session's trades on the ticker: entries 1, 2 (adds 1+1), exits 1a, 1b, ... */
+  renderSessionTrades(m: any) {
+    const box = document.getElementById("sesstrades")!;
+    const t = (ts: number) => new Date(ts * 1000).toLocaleTimeString("en-US", { timeZone: "America/New_York", hour12: false });
+    const n = (x: any) => Number(x).toFixed(2);
+    const rows = (m.trades || []).map((tr: any) => {
+      const lines = [...tr.entries.map((e: any) => ({ ...e, kind: "in" })), ...tr.exits.map((x: any) => ({ ...x, kind: "out" }))]
+        .sort((a: any, b: any) => a.ts - b.ts)
+        .map((x: any) => `<tr class="${x.kind}"><td><b>${x.label}</b></td><td>${t(x.ts)}</td><td>${x.action === "BUY" ? "buy" : "sell"} ${x.qty}</td><td>@ ${n(x.price)}</td><td class="muted">${x.kind === "out" ? x.origin : ""}</td></tr>`).join("");
+      const net = tr.net == null ? `<span class="muted">open</span>` : `<b class="${Number(tr.net) >= 0 ? "up" : "down"}">${Number(tr.net) >= 0 ? "+" : "−"}$${Math.abs(Number(tr.net)).toFixed(2)}</b>`;
+      return `<tr class="hdr"><td colspan="5">Trade ${tr.n} · ${tr.side}${tr.setup && tr.setup !== tr.side ? ` · ${tr.setup}` : ""} · ${net}</td></tr>${lines}`;
+    }).join("");
+    box.innerHTML = `<div class="sthead">${m.symbol} trades ${m.day} <button id="sessclose" class="mini">✕</button></div>` +
+      (rows ? `<table>${rows}</table>` : `<div class="muted">No trades on ${m.symbol} this session</div>`);
+    box.classList.remove("hidden");
+  }
+
+  /** A small picture of the 1-min chart for each closed trade (journal "Photo" column). */
+  thumbTrades(trades: any[]) {
+    for (const t of trades) {
+      if (!t.trade_id || this.thumbed.has(t.trade_id)) continue;
+      this.thumbed.add(t.trade_id);
+      if (Date.now() / 1000 - t.ts > 120 || t.thumb) continue;          // only trades that just closed
+      try {
+        const shot = this.views[0].chart.takeScreenshot();
+        const c = document.createElement("canvas");
+        const w = 480, h = Math.round(shot.height * (480 / shot.width));
+        c.width = w; c.height = h;
+        c.getContext("2d")!.drawImage(shot, 0, 0, w, h);
+        this.send("thumb", { trade_id: t.trade_id, png: c.toDataURL("image/png") });
+      } catch { /* no chart yet */ }
+    }
+  }
+
   renderTrades(trades: any[]) {
+    this.thumbTrades(trades);
     const el = document.getElementById("trades")!;
     const n = (x: any) => (x == null ? "—" : Number(x).toFixed(2));
     el.innerHTML = trades.length ? trades.slice().reverse().map((t) => {

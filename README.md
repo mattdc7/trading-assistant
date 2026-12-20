@@ -220,3 +220,16 @@ The demo's past-mover history is synthetic and marked "DEMO history" in the HUD.
 - **Halt bands and trade risk:** the preview and the open position show the loss-side band's distance in $ and R,
   and when the band sits before the stop, the estimated loss if a halt reopens `halts.gap_risk_pct` (10%,
   PLACEHOLDER) past it. Chart band labels show their distance in R.
+
+## Journal, session trades, ticker log (trader request 2026-12-20)
+
+- **% lines** from the current session's high: PM high in pre-market, HOD in regular hours, AH high after 4 PM.
+- **Trades button** (top, near P&L): this session's trades on the ticker. Entries are numbered 1, 2; adds are 1+1; partial exits are 1a, 1b, 1c.
+- **Journal button**: opens a separate window (`journal.html`) that can stay open any time the engine runs. Tabs:
+  - Calendar: the month by weekday, with totals and costs.
+  - Day: the per-trade sheet (bought/sold, averages, fees, HTB, realized/unrealized, gross/net).
+  - Tickers: every scanned or traded ticker, with session volumes, float, high/low, fees, % up, borrow rate and a chart thumbnail.
+  All filled automatically. Notes fields (x, strategy, data/software cost, interest) are editable.
+- **Fees**: IBKR reports one commission total. SEC (Section 31, $20.60 per $1M on sells) and FINRA TAF ($0.000195/share, max $9.79) are estimated and split out; the rest is shown as commission. Locates and ECN show 0 on IBKR (no per-trade locates, no ECN line items).
+- A chart thumbnail is saved to `data/thumbs/` when a trade closes.
+- "slip" in the Trades log is slippage only: the fill against the price when the order was sent (stops: against the stop price). It is not the trade's total loss.
