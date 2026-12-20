@@ -143,3 +143,32 @@ class LuldTracker:
     def tight_band(self) -> bool:
         """Closed above $3.00: the tighter 10% (Tier 2) / 5% (Tier 1) band applies today."""
         return self.prev_close is not None and self.prev_close > D(self.cfg.halts.tier_price_high)
+
+
+def band_risk(side: Side, price: Decimal, stop: Decimal, r: Decimal | None, bands: Bands | None,
+              gap_pct: Decimal) -> dict | None:
+    """How the LULD bands bear on a trade (trader request 2026-12-19).
+
+    - loss side band (long: lower, short: upper): its distance from price in $, % and R. If it sits between
+      price and the stop, a halt can trigger there before the stop does, and the stock can reopen past the stop.
+      The gap loss is estimated with `gap_pct` beyond the band [PLACEHOLDER until halt reopen gaps are measured].
+    - profit side band: where a halt would pause a winning trade (target beyond it can't fill until it reopens)."""
+    if bands is None or price is None or stop is None:
+        return None
+    loss_edge = bands.lower if side is Side.LONG else bands.upper
+    gain_edge = bands.upper if side is Side.LONG else bands.lower
+    dist = abs(price - loss_edge)
+    rr = r if r else abs(price - stop)
+    beyond = stop <= loss_edge if side is Side.LONG else stop >= loss_edge
+    out = {"loss_band": float(loss_edge), "loss_band_dist": float(dist),
+           "loss_band_pct": float(dist / price) if price else None,
+           "loss_band_r": float(dist / rr) if rr else None,
+           "gain_band": float(gain_edge), "gain_band_r": float(abs(gain_edge - price) / rr) if rr else None,
+           "stop_beyond_band": bool(beyond), "kind": bands.kind, "gap_pct": float(gap_pct)}
+    if beyond and rr:
+        reopen = loss_edge * (1 - gap_pct) if side is Side.LONG else loss_edge * (1 + gap_pct)
+        out["gap_loss_r"] = float(abs(price - reopen) / rr)
+        out["gap_reopen"] = float(reopen)
+    if bands.kind == "overnight":
+        out["note"] = "overnight bands limit prices; there is no automatic pause"
+    return out

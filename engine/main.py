@@ -271,6 +271,8 @@ def handle_command(engine: Engine, msg: dict) -> dict:
     if c == "disarm":
         n = engine.disarm(sym, "trader")
         return {"ok": True, "info": f"{n} disarmed"}
+    if c == "exec_stats":
+        return {"ok": True, "stats": engine.execution_stats()}
     if c == "panic":
         engine.panic(None if msg.get("all") else sym)
         return {"ok": True}
@@ -396,7 +398,28 @@ def build_intel(cfg, engine, tracker, *, demo: bool):
     alpaca = AlpacaData() if (not demo and cfg.alpaca.get("enabled", True)) else None
     intel = Intel(cfg, engine, tracker, recorder, history, filings, alpaca)
     intel.pending_alerts = pending
+    from .borrow import BorrowTracker, ShortFile, demo_fee_model
+    intel.borrow = BorrowTracker(cfg, engine, writer, None if demo else ShortFile())
+    if demo:
+        intel.borrow.fee_model = demo_fee_model(engine)
     return intel
+
+
+async def borrow_loop(cfg, intel, tracker) -> None:
+    """Borrow samples every borrow.sample_s; IBKR's short-stock file every borrow.file_poll_s (worker thread)."""
+    from .borrow import sample_symbols
+    b = intel.borrow
+    last_file = 0.0
+    while True:
+        try:
+            if b.file is not None and time.time() - last_file >= float(cfg.borrow.file_poll_s):
+                last_file = time.time()
+                if await asyncio.to_thread(b.file.poll):
+                    log.info("IBKR short-stock file updated: %s", b.file.stamp)
+            b.sample(sample_symbols(intel.engine, tracker, intel.focus, float(cfg.borrow.start_pct)))
+        except Exception:  # noqa: BLE001 - borrow data must never stop trading
+            log.exception("borrow sampling failed")
+        await asyncio.sleep(float(cfg.borrow.sample_s))
 
 
 def flush_intel_alerts(intel, engine) -> None:
@@ -521,6 +544,7 @@ async def run_demo(cfg, symbol: str) -> None:
              for i, (s_, (pc, px)) in enumerate(others.items())]
     await asyncio.gather(demo_feed(broker, symbol, last, int(cfg.demo.seed), engine=engine, pause_s=pause),
                          *feeds, scan_loop(), intel_loop(cfg, engine, intel, tracker, lambda: [symbol]),
+                         borrow_loop(cfg, intel, tracker),
                          ui_server(engine, [symbol], tracker), guard_loop(engine, float(cfg.guard.interval_s)),
                          update_watch())
 
@@ -667,6 +691,7 @@ async def run_paper(cfg, symbol: str) -> None:
 
     await asyncio.gather(ui_server(engine, [symbol], tracker, on_focus), guard_loop(engine, float(cfg.guard.interval_s)),
                          scan_loop(), slot_loop(), intel_loop(cfg, engine, intel, tracker, intel_symbols),
+                         borrow_loop(cfg, intel, tracker),
                          backfill_yesterday(), update_watch())
 
 

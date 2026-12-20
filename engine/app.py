@@ -25,6 +25,7 @@ from .models import (ZERO, Action, Alert, D, EntryPreview, OrderSpec, OrderStatu
                      Role, Side, TIF)
 from .orders.ledger import SymbolLedger, TrackedOrder
 from .sessions import Session, SessionClock
+from .halts import band_risk
 from .sizing import min_stop_distance, plan_entry
 
 REF_PREFIX = "ta"
@@ -66,6 +67,10 @@ class Trade:
     stop_moves: list = field(default_factory=list)   # [ts, price, why]
     mfe: Decimal = ZERO                 # best move in the trade's favour, $/share from the average entry
     mae: Decimal = ZERO                 # worst move against it, $/share (a positive number)
+    slip_entry: Decimal = ZERO          # execution cost vs the decision price, $ (positive = worse), entries
+    slip_exit: Decimal = ZERO           # same for exits (stops measured from the stop price)
+    latency_sum: float = 0.0            # decision -> fill seconds, summed over fills
+    fills: int = 0
 
     def to_json(self) -> dict:
         d = asdict(self)
@@ -75,7 +80,7 @@ class Trade:
     @classmethod
     def from_json(cls, d: dict) -> "Trade":
         dec = {"risk_level", "stop_price", "avg", "r", "realized", "target_r", "target_price", "target_size",
-               "costs", "exit_value", "entry_cap", "entry_mid", "mfe", "mae"}
+               "costs", "exit_value", "entry_cap", "entry_mid", "mfe", "mae", "slip_entry", "slip_exit"}
         kw = {k: (D(v) if k in dec and v is not None else v) for k, v in d.items()}
         kw["side"] = Side(kw["side"])
         known = set(cls.__dataclass_fields__)
@@ -132,6 +137,16 @@ class EngineStore:
         self.db.execute("CREATE TABLE IF NOT EXISTS events (ts REAL, symbol TEXT, kind TEXT, body TEXT)")
         self.db.execute("CREATE TABLE IF NOT EXISTS journal (trade_id TEXT PRIMARY KEY, ts REAL, symbol TEXT, "
                         "setup TEXT, body TEXT)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS executions (ts REAL, symbol TEXT, trade_id TEXT, role TEXT, "
+                        "session TEXT, body TEXT)")
+
+    def execution(self, row: dict) -> None:
+        self.db.execute("INSERT INTO executions VALUES (?,?,?,?,?,?)", (row["ts"], row["symbol"], row["trade_id"],
+                        row["role"], row.get("session", ""), json.dumps(row, default=str)))
+
+    def executions(self, since: float = 0) -> list[dict]:
+        return [json.loads(b) for (b,) in self.db.execute("SELECT body FROM executions WHERE ts >= ? ORDER BY ts",
+                                                          (since,)).fetchall()]
 
     def journal(self, row: dict) -> None:
         self.db.execute("INSERT OR REPLACE INTO journal VALUES (?,?,?,?,?)",
@@ -192,6 +207,7 @@ class Engine:
         self._cid = itertools.count(1)
         self._cond_cancel_day: dt.date | None = None
         self.intel = None                            # engine.intel.Intel when phases 4-5 are wired in
+        self.decisions: dict[int, dict] = {}         # order id -> price/quote when the app decided to send it
         self._depth = 0                     # >0 while handling an event or talking to the broker
         broker.set_listener(self.on_event)
 
@@ -376,6 +392,7 @@ class Engine:
             return
         self.risk.record_costs(sym, commissions=f.commission)
         tr.costs += D(f.commission)
+        self._record_execution(sym, o, f, tr)
         if o.role is Role.ENTRY:
             tr.avg = (tr.avg * tr.held + f.price * f.qty) / (tr.held + f.qty)
             tr.held += f.qty
@@ -532,11 +549,68 @@ class Engine:
             if not led.can_add(held, spec.qty):        # last line of defence for SPEC §6.1
                 self.alert("critical", sym, f"blocked {origin}: would exceed shares held")
                 return None
+        decision = self._decision(sym, spec, role, origin)
         oid = self._call_broker(self.broker.place, spec)
         t = TrackedOrder(oid, role, spec, origin=origin)
+        self.decisions[oid] = decision
         led.add(t)                                      # registered before any answer is handled
         self._after_call()
         return t
+
+    def _decision(self, sym: str, spec: OrderSpec, role: Role, origin: str) -> dict:
+        """The price the trader (or the app) acted on: the ask for a buy, the bid for a sell, at that moment.
+        A protective stop is measured from its stop price when it fills (see _record_execution)."""
+        q = self.quote(sym)
+        px = None if q is None else (q.ask if spec.action is Action.BUY else q.bid)
+        return {"ts": self.now(), "price": px, "mid": None if q is None else q.mid,
+                "spread": None if q is None else q.spread, "role": role.value, "origin": origin}
+
+    def _record_execution(self, sym: str, o: TrackedOrder, f, tr: Trade) -> None:
+        """SPEC/journal: every fill against the price at decision time (execution quality, slippage, latency)."""
+        d = self.decisions.get(o.order_id) or {}
+        stop_fill = o.role is Role.STOP and o.spec.stop is not None
+        ref = o.spec.stop if stop_fill else d.get("price")
+        sign = 1 if f.action is Action.BUY else -1
+        slip = None if ref is None else sign * (f.price - D(ref))                  # + = paid worse than decided
+        dollars = None if slip is None else slip * f.qty
+        latency = max(0.0, self.now() - float(d.get("ts", self.now())))
+        if dollars is not None:
+            if o.role is Role.ENTRY:
+                tr.slip_entry += dollars
+            else:
+                tr.slip_exit += dollars
+        tr.latency_sum += latency
+        tr.fills += 1
+        sess = self.clock.session(self.now())
+        g = lambda x: None if x is None else str(round(D(x), 4))
+        row = {"ts": self.now(), "symbol": sym, "trade_id": tr.trade_id, "role": o.role.value, "origin": o.origin,
+               "action": f.action.value, "qty": f.qty, "fill": str(f.price),
+               "decision": g(ref), "decision_basis": "stop price" if stop_fill else "bid/ask at decision",
+               "decision_mid": g(d.get("mid")), "spread_at_decision": g(d.get("spread")),
+               "slip_per_share": g(slip), "slip_dollars": g(dollars),
+               "slip_r": g(slip / tr.r) if slip is not None and tr.r else None,
+               "latency_s": round(latency, 3), "session": sess.value if sess else "",
+               "minute_et": self.clock.to_et(self.now()).strftime("%H:%M"), "commission": str(f.commission)}
+        self.store.execution(row)
+
+    def execution_stats(self, since: float = 0) -> dict:
+        """Average slippage and latency by role and session, from the executions table."""
+        out: dict = {}
+        for r in self.store.executions(since):
+            if r.get("slip_per_share") is None:
+                continue
+            k = f"{r['role']}/{r['session']}"
+            a = out.setdefault(k, {"fills": 0, "shares": 0, "slip_dollars": 0.0, "slip_cents_avg": 0.0, "latency_avg_s": 0.0})
+            a["fills"] += 1
+            a["shares"] += int(r["qty"])
+            a["slip_dollars"] += float(r["slip_dollars"])
+            a["slip_cents_avg"] += float(r["slip_per_share"]) * 100
+            a["latency_avg_s"] += float(r["latency_s"])
+        for a in out.values():
+            a["slip_cents_avg"] = round(a["slip_cents_avg"] / a["fills"], 2)
+            a["latency_avg_s"] = round(a["latency_avg_s"] / a["fills"], 3)
+            a["slip_dollars"] = round(a["slip_dollars"], 2)
+        return out
 
     def _modify(self, o: TrackedOrder, spec: OrderSpec) -> None:
         o.pending = spec
@@ -565,6 +639,7 @@ class Engine:
             spec = _replace(o.spec, qty=new_qty, stop=trigger_now, limit=px)
         o.role = Role.EXIT
         o.origin = "exit"
+        self.decisions[o.order_id] = self._decision(sym, spec, Role.EXIT, "exit (stop moved to execute now)")
         self._modify(o, spec)
 
     # ------------------------------------------------------------------ quotes: escalation, kill, targets
@@ -677,6 +752,9 @@ class Engine:
             if why:
                 p.warnings.append(why)
         return p
+
+    def _gap_pct(self) -> Decimal:
+        return D(self.cfg.halts.get("gap_risk_pct", "0.10"))
 
     def setup_tag(self, sym: str, side: Side) -> str:
         if side is Side.LONG:
@@ -1258,6 +1336,8 @@ class Engine:
                 "exit_all": tr.exit_all, "costs": f(tr.costs), "no_auto_target": tr.no_auto_target,
                 "entry_filled": tr.entry_filled, "setup": tr.setup,
                 "r_lines": {f"{k}R": f(tr.avg + tr.side.sign * k * tr.r) for k in (1, 2, 3)} if tr.r else {},
+                "band_risk": band_risk(tr.side, m.last if m.last is not None else tr.avg, tr.stop_price, tr.r, hb,
+                                       self._gap_pct()) if tr.held else None,
             }
         sides = (Side.LONG, Side.SHORT) if not tr else (tr.side,)
         if tr and u.trader_level is not None:
@@ -1269,6 +1349,7 @@ class Engine:
                     out.setdefault("previews", {})[side.value] = {
                         "add": tr is not None and tr.side is side, "level": f(p.risk_level), "cap": f(p.cap), "shares": p.shares,
                         "risk": f(p.risk_dollars), "auto": p.auto_level, "warnings": p.warnings,
+                        "band_risk": band_risk(side, p.cap, p.risk_level, p.per_share, hb, self._gap_pct()),
                         "r_lines": {k: f(v) for k, v in p.r_lines.items()}}
                 else:
                     out.setdefault("previews", {})[side.value] = {"rejected": p.reason}
@@ -1289,7 +1370,10 @@ def journal_extra(tr: Trade, exit_avg, net: Decimal) -> dict:
             "entry_cap": f(tr.entry_cap), "entry_mid": f(tr.entry_mid), "slippage_vs_mid": f(slip_mid),
             "r_multiple": f(r_mult), "mfe_r": f(tr.mfe / tr.r) if tr.r else None,
             "mae_r": f(tr.mae / tr.r) if tr.r else None, "outcome": label,
-            "net_r": f(net / risk_dollars) if risk_dollars else None}
+            "net_r": f(net / risk_dollars) if risk_dollars else None,
+            "slip_entry": f(tr.slip_entry), "slip_exit": f(tr.slip_exit), "slip_total": f(tr.slip_entry + tr.slip_exit),
+            "slip_r": f((tr.slip_entry + tr.slip_exit) / risk_dollars) if risk_dollars else None,
+            "latency_avg_s": round(tr.latency_sum / tr.fills, 3) if tr.fills else None}
 
 
 

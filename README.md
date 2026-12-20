@@ -201,3 +201,22 @@ Not yet done:
 
 `config/local.yaml` (not committed) is now loaded automatically when it exists.
 The demo's past-mover history is synthetic and marked "DEMO history" in the HUD.
+
+## Borrow tracking, execution journal, halt-band risk (trader request 2026-12-19)
+
+- **Borrow (`engine/borrow.py`):** once a ticker is up 15% (and for the focused ticker and open shorts), every 5 s
+  the app records shortable shares (IBKR tick 89), the shortable level (tick 46) and IBKR's fee rate, rebate rate
+  and available shares from its public short-stock file (ftp2.interactivebrokers.com, user `shortstock`, `usa.txt`,
+  re-read every 5 minutes), with price, % up, distance from the high, VWAP extension, session and time of day
+  (`borrow_samples` in `data/market.sqlite`). Every change is logged with the seconds since the previous change
+  (`borrow_changes`), which measures how often IBKR really refreshes each value. `BorrowTracker.patterns()`
+  summarises fee and availability by half-hour and by % up. IBKR has no per-trade locates (it charges a daily
+  fee on shorts held overnight); the `locate_price` column is there for a locate broker later.
+- **Execution journal:** every fill is stored (`executions` in `data/engine.sqlite`) against the price at decision
+  time: the ask (buys) or bid (sells) when the order was sent, or the stop price for a stop fill. Slippage per
+  share, in dollars and in R, spread at decision, latency, session and minute. Each closed trade's journal row
+  has entry, exit and total slippage. `exec_stats` (WebSocket command) averages slippage and latency by role
+  and session.
+- **Halt bands and trade risk:** the preview and the open position show the loss-side band's distance in $ and R,
+  and when the band sits before the stop, the estimated loss if a halt reopens `halts.gap_risk_pct` (10%,
+  PLACEHOLDER) past it. Chart band labels show their distance in R.

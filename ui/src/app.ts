@@ -838,8 +838,15 @@ class App {
       v.line("pml", m.pm_low, "#8bc34a", "PM low", LineStyle.Dotted);
       v.line("ahh", m.ah_high, "#ffb74d", "AH high", LineStyle.Dotted);
       v.line("ahl", m.ah_low, "#ffb74d", "AH low", LineStyle.Dotted);
-      v.line("luld_up", s.halt?.upper, "#ff1744", `halt ${s.halt?.label ?? ""}`, LineStyle.Dashed, 2);
-      v.line("luld_dn", s.halt?.lower, "#ff1744", `halt ${s.halt?.label ?? ""}`, LineStyle.Dashed, 2);
+      const br = this.currentBandRisk(s);
+      const rTag = (edge: number | undefined) => {
+        if (!br || edge == null) return "";
+        if (Math.abs(edge - br.loss_band) < 1e-9) return ` · ${br.loss_band_r?.toFixed(1)}R${br.stop_beyond_band ? " ⚠ before stop" : ""}`;
+        if (Math.abs(edge - br.gain_band) < 1e-9 && br.gain_band_r != null) return ` · +${br.gain_band_r.toFixed(1)}R`;
+        return "";
+      };
+      v.line("luld_up", s.halt?.upper, "#ff1744", `halt ${s.halt?.label ?? ""}${rTag(s.halt?.upper)}`, LineStyle.Dashed, 2);
+      v.line("luld_dn", s.halt?.lower, "#ff1744", `halt ${s.halt?.label ?? ""}${rTag(s.halt?.lower)}`, LineStyle.Dashed, 2);
       (m.reversion || []).forEach(([pct, price]: [number, number], i: number) =>
         v.line(`rev${i}`, price, REV_COLORS[i % REV_COLORS.length], `-${Math.round(pct * 100)}%`, LineStyle.SparseDotted));
       const pos = s.position;
@@ -907,6 +914,8 @@ class App {
       ${this.sharesBox(s)}
       <div class="quote"><span>Last <b>${f2(m.last)}</b></span><span>Bid <b>${f2(m.bid)}</b></span><span>Ask <b>${f2(m.ask)}</b></span><span>Spread <b>${f2(spread)}</b></span></div>
       <div class="row">${s.halt ? `Halt band <b class="band">${f2(s.halt.lower)} – ${f2(s.halt.upper)}</b> (${s.halt.label})` : "No halt band this session"}${s.tight_band ? ' <span class="tight">closed &gt; $3: tight band</span>' : ""}</div>
+      ${this.bandRiskRow(s)}
+      ${this.borrowRow(s)}
       ${this.signalsRow(s)}
       ${this.intelRows(s)}
       <div class="row muted">PM ${f2(m.pm_high)}/${f2(m.pm_low)} · HOD/LOD ${f2(m.hod)}/${f2(m.lod)} · AH ${f2(m.ah_high)}/${f2(m.ah_low)} · VWAP ${f2(m.vwap)}</div>
@@ -918,6 +927,36 @@ class App {
     const go = document.getElementById("flipgo"), no = document.getElementById("flipno");
     if (go) go.onclick = () => this.confirmFlip();
     if (no) no.onclick = () => this.cancelFlip();
+  }
+
+  /** The trade's band on the losing side: how far in R, and whether a halt there could jump the stop. */
+  currentBandRisk(s: Snapshot): any {
+    if (s.position) return s.position.band_risk;
+    const m = s.market, pv = s.previews || {};
+    const side = s.trader_level != null ? (s.trader_level < (m.ask ?? m.last) ? "long" : "short") : pv.short?.auto ? "short" : pv.long?.auto ? "long" : null;
+    return side ? pv[side]?.band_risk : null;
+  }
+
+  bandRiskRow(s: Snapshot): string {
+    const b = this.currentBandRisk(s);
+    if (!b) return "";
+    const r = (x: number | null | undefined) => (x == null ? "—" : `${x.toFixed(1)}R`);
+    const loss = `${b.loss_band.toFixed(2)} is ${b.loss_band_dist.toFixed(2)} (${r(b.loss_band_r)}) from price`;
+    if (b.stop_beyond_band) {
+      return `<div class="row"><b class="warn">HALT RISK</b>: band ${loss}, before your stop. A halt there can reopen past the stop: about <b class="down">${r(b.gap_loss_r)}</b> at a ${(b.gap_pct * 100).toFixed(0)}% gap${b.note ? ` · ${b.note}` : ""}</div>`;
+    }
+    return `<div class="row muted">Loss-side band ${loss} · stop is inside it · profit-side band ${b.gain_band.toFixed(2)} (${r(b.gain_band_r)})</div>`;
+  }
+
+  /** Short borrow: shares available, IBKR fee and what a night would cost. */
+  borrowRow(s: Snapshot): string {
+    const b = s.intel?.borrow;
+    if (!b) return "";
+    const k = (n: number | null | undefined) => (n == null ? "—" : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(0)}k` : `${n}`);
+    const fee = b.fee_rate == null ? "fee —" : `fee <b class="${b.fee_rate >= 50 ? "down" : b.fee_rate >= 10 ? "warn" : ""}">${b.fee_rate.toFixed(1)}%/yr</b>`;
+    const night = b.fee_rate != null && b.price ? ` · ≈$${(Math.ceil(100 * b.price * 1.02) * b.fee_rate / 100 / 360).toFixed(2)}/night per 100 sh` : "";
+    const age = b.secs_since_change?.shortable_shares != null ? ` · avail. changed ${Math.round(b.secs_since_change.shortable_shares / 60)}m ago` : "";
+    return `<div class="row sig muted">${b.demo ? "DEMO " : ""}Borrow ${k(b.shortable_shares)} sh${b.available != null ? ` (IBKR file ${k(b.available)})` : ""} · ${fee}${night}${age}</div>`;
   }
 
   /** Catalyst, SEC dilution and filings, and how comparable past movers did (SPEC §11). */
@@ -1061,7 +1100,7 @@ class App {
     const n = (x: any) => (x == null ? "—" : Number(x).toFixed(2));
     el.innerHTML = trades.length ? trades.slice().reverse().map((t) => {
       const net = Number(t.net ?? t.realized);
-      return `<div class="trade"><b>${t.symbol}</b> ${t.side} ${t.shares} · in ${n(t.avg)} → out ${n(t.exit_avg)} · <span class="${net >= 0 ? "up" : "down"}">${net >= 0 ? "+" : ""}${net.toFixed(2)}</span> <span class="muted">(costs ${n(t.costs)})</span></div>`;
+      return `<div class="trade"><b>${t.symbol}</b> ${t.side} ${t.shares} · in ${n(t.avg)} → out ${n(t.exit_avg)} · <span class="${net >= 0 ? "up" : "down"}">${net >= 0 ? "+" : ""}${net.toFixed(2)}</span> <span class="muted">(costs ${n(t.costs)}${t.slip_total != null ? ` · slip ${Number(t.slip_total) >= 0 ? "−" : "+"}$${Math.abs(Number(t.slip_total)).toFixed(2)}` : ""})</span></div>`;
     }).join("") : `<div class="muted">No closed trades yet</div>`;
   }
 

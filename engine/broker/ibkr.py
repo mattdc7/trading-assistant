@@ -309,6 +309,12 @@ class IBKRPaperAdapter(BrokerAdapter):
         v = getattr(t, "shortableShares", None) if t else None
         return int(v) if v and v == v else None          # NaN -> unknown -> short blocked
 
+    def shortable_level(self, symbol: str) -> float | None:
+        """Tick 46: > 2.5 at least 1,000 shares available; > 1.5 shortable if a locate is found; <= 1.5 not shortable."""
+        t = self._tickers.get(symbol)
+        v = getattr(t, "shortable", None) if t else None
+        return float(v) if v is not None and v == v else None
+
     def overnight_eligible(self, symbol: str) -> bool:
         return False                                      # [VERIFY] fail closed until eligibility is checked (§13)
 

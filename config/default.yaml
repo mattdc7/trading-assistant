@@ -90,6 +90,7 @@ halts:                            # LULD (confirmed with the trader 2026-12-16);
   reference_min_hold_s: 30        # a new reference price stands at least 30 s (LULD Plan)
   limit_state_pause_s: 15         # at a band this long -> 5-minute trading pause
   pause_s: 300
+  gap_risk_pct: 0.10              # PLACEHOLDER: assumed reopen gap past a band, for the halt gap-risk estimate
 
 gates:                            # SPEC §5.3
   # block = spec rule (front-side shorts refused unless parabolic + weakness + level at/above the high +
@@ -119,6 +120,11 @@ storage:                          # SPEC §12 storage policy
   raw_trades_days: 90             # then deleted
   record_1s: true
   min_free_pct: 0.20              # warn when the data drive has less free space than this
+
+borrow:                           # short borrow tracking (trader request 2026-12-19)
+  sample_s: 5                     # one sample per ticker every 5 s once a move has begun
+  start_pct: 0.15                 # "a move has begun": up 15% (the watch threshold)
+  file_poll_s: 300                # re-read IBKR's short-stock FTP file (fee, rebate, available) [VERIFY its refresh rate]
 
 macro:                            # SPEC §9 direction-change alerts [PLACEHOLDER thresholds]
   delta_min_share: 0.10           # a delta turn counts when |delta| >= 10% of the window's volume

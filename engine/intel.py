@@ -33,6 +33,7 @@ class Intel:
         self.catalyst: dict[str, dict] = {}
         self.scores: dict[str, tuple[float, dict]] = {}
         self.new_filings: list[dict] = []
+        self.borrow = None                         # borrow.BorrowTracker
         engine.trade_hooks.append(self.on_trade)
         engine.signal_hooks.append(self.on_signal)
         engine.intel = self
@@ -220,6 +221,7 @@ class Intel:
                 "sec": "on" if self.filings is not None and self.filings.client.enabled else "off: set sec.user_agent",
                 "macro": [r for _d, r in self.macro.latest.get(sym, [])],
                 "demo": bool(getattr(self, "demo_history", False)),
+                "borrow": self.borrow.snapshot(sym) if self.borrow is not None else None,
                 "score": sc}
 
 
