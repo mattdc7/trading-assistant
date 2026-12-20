@@ -191,6 +191,7 @@ class Engine:
         self.conditionals: dict[str, list[Conditional]] = {}
         self._cid = itertools.count(1)
         self._cond_cancel_day: dt.date | None = None
+        self.intel = None                            # engine.intel.Intel when phases 4-5 are wired in
         self._depth = 0                     # >0 while handling an event or talking to the broker
         broker.set_listener(self.on_event)
 
@@ -1240,7 +1241,8 @@ class Engine:
                "conditionals": [c.to_json() for c in self.conditionals.get(sym, []) if c.state in ("armed", "fired")],
                "signals": {**m.micro.snapshot(), "parabolic": m.parabolic(), "tbt": self.broker.has_tick_by_tick(sym),
                            "flow": m.flow.summary(self.now())},
-               "run": m.run,
+               "run": m.run_info(),
+               "intel": self.intel.snapshot(sym) if self.intel is not None else None,
                "orders": [{"id": o.order_id, "role": o.role.value, "origin": o.origin, "qty": o.remaining,
                            "stop": f(o.spec.stop), "limit": f(o.spec.limit), "status": o.status.value,
                            "busy": o.busy} for o in led.orders.values() if o.live]}

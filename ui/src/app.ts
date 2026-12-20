@@ -908,6 +908,7 @@ class App {
       <div class="quote"><span>Last <b>${f2(m.last)}</b></span><span>Bid <b>${f2(m.bid)}</b></span><span>Ask <b>${f2(m.ask)}</b></span><span>Spread <b>${f2(spread)}</b></span></div>
       <div class="row">${s.halt ? `Halt band <b class="band">${f2(s.halt.lower)} – ${f2(s.halt.upper)}</b> (${s.halt.label})` : "No halt band this session"}${s.tight_band ? ' <span class="tight">closed &gt; $3: tight band</span>' : ""}</div>
       ${this.signalsRow(s)}
+      ${this.intelRows(s)}
       <div class="row muted">PM ${f2(m.pm_high)}/${f2(m.pm_low)} · HOD/LOD ${f2(m.hod)}/${f2(m.lod)} · AH ${f2(m.ah_high)}/${f2(m.ah_low)} · VWAP ${f2(m.vwap)}</div>
       ${p ? `<div class="row">Stop <b>${f2(p.stop)}</b> · R/sh ${f2(p.r)} · open R ${p.open_r == null ? "—" : p.open_r.toFixed(2)} · unreal $${f2(p.unrealized)} · real $${f2(p.realized)}</div>
         <div class="row">${p.no_auto_target ? '<b class="warn">Auto exit OFF</b> (Shift+V turns it on)' : `Target ${f2(p.target)} (${fmtSize(p.target_size)})`}${p.exit_all ? " · <b>EXITING</b>" : ""} · costs $${f2(p.costs)}</div>`
@@ -917,6 +918,31 @@ class App {
     const go = document.getElementById("flipgo"), no = document.getElementById("flipno");
     if (go) go.onclick = () => this.confirmFlip();
     if (no) no.onclick = () => this.cancelFlip();
+  }
+
+  /** Catalyst, SEC dilution and filings, and how comparable past movers did (SPEC §11). */
+  intelRows(s: Snapshot): string {
+    const i = s.intel;
+    if (!i) return "";
+    const esc = (t: string) => String(t ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
+    const pc = (x: number | null | undefined) => (x == null ? "—" : `${Math.round(x * 100)}%`);
+    const d = i.dilution;
+    const dil = d ? `<span class="${d.score >= 50 ? "down" : d.score >= 25 ? "warn" : ""}" title="${esc(d.summary)}">dilution ${d.score} (${d.confidence})</span>`
+      : `<span class="muted" title="SEC EDGAR">dilution ${i.sec === "on" ? "…" : "off"}</span>`;
+    const fl = (i.filings || []).slice(0, 2).map((f: any) => `<span title="${esc(f.url)}">${esc(f.form)} ${esc((f.filed || "").slice(5))}</span>`).join(", ");
+    const news = (i.news || []).map((h: string) => esc(h)).join("\n");
+    let out = `<div class="row sig"><span title="${news}">${esc(i.catalyst ?? "catalyst —")}</span> · ${dil}${fl ? ` · ${fl}` : ""}</div>`;
+    const sc = i.score;
+    if (sc && sc.n > 0) {
+      const p = sc.probabilities || {}, b = sc.base_rates || {};
+      const drv = (sc.drivers || []).map((x: any) => `${x.criterion}: ${x.label} ${pc(x.rate)} vs ${pc(x.base)}`).join("\n");
+      out += `<div class="row sig muted" title="${esc(drv)}">${s.intel.demo ? "DEMO history · " : ""}past movers N=${sc.n} (${sc.confidence}${sc.small_sample ? ", small sample" : ""}):
+        fade 30% off HOD <b>${pc(p.fade_hod_30)}</b> (${pc(b.fade_hod_30)}) · +25% over PM high <b>${pc(p.cont_pm_25)}</b> (${pc(b.cont_pm_25)}) · red close <b>${pc(p.day_fade)}</b></div>`;
+    } else if (sc) {
+      out += `<div class="row sig muted">past movers: none labelled yet (recording builds this up)</div>`;
+    }
+    if ((i.macro || []).length) out += `<div class="row sig muted">macro: ${esc(i.macro.join(", "))}</div>`;
+    return out;
   }
 
   /** Short setup and order flow at a glance (SPEC §2, §5.3, §9). */

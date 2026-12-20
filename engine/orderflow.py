@@ -118,6 +118,7 @@ class OrderFlow:
         self.tpo: dict[Decimal, set] = defaultdict(set)   # price -> set of 1-min periods
         self.anchor = None
         self.completed: list[tuple[str, FlowBar]] = []
+        self.last_qimb: float | None = None
 
     def reset_session(self, anchor) -> None:
         """Cumulative delta restarts with the VWAP anchor (4:00, 9:30, 16:00, 20:00)."""
@@ -129,6 +130,7 @@ class OrderFlow:
         bs, as_ = getattr(q, "bid_size", 0) or 0, getattr(q, "ask_size", 0) or 0
         if bs + as_ > 0:
             v = (bs - as_) / (bs + as_)
+            self.last_qimb = v
             for fb in (self.sec, self.b5, self.m1):
                 fb.on_qimb(q.ts, v)
 
@@ -147,6 +149,8 @@ class OrderFlow:
         self.completed = []
         for name, fb in (("1s", self.sec), ("5s", self.b5), ("1m", self.m1)):
             done = fb.on_trade(ts, price, int(size), side)
+            if fb.current.qimb_n == 0 and self.last_qimb is not None:
+                fb.current.qimb_sum, fb.current.qimb_n = self.last_qimb, 1    # the quote in force when the bar opened
             if done is not None:
                 self.completed.append((name, done))
                 if name == "1s":

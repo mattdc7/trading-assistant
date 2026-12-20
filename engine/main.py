@@ -374,6 +374,89 @@ async def guard_loop(engine: Engine, interval: float) -> None:
         engine.tick()
 
 
+# ------------------------------------------------------------------ phases 4-5 wiring
+def build_intel(cfg, engine, tracker, *, demo: bool):
+    """Recorder, SEC filings, Alpaca, macro alerts and scoring. Demo keeps everything in memory."""
+    from .alpaca import AlpacaData
+    from .intel import Intel
+    from .recorder import RawTrades, Recorder, Writer
+    from .scoring import MoverHistory
+    from .sec import EdgarClient, FilingWatch
+
+    st = cfg.storage
+    writer = Writer(":memory:" if demo else str(st.db))
+    raw = None if demo else RawTrades(st.raw_dir)
+    recorder = Recorder(cfg, engine, writer, raw, tracked=lambda: set(tracker.watched), data_dir="data")
+    history = MoverHistory(":memory:" if demo else str(cfg.scoring.db))
+    pending: list = []
+    filings = None
+    ua = str(cfg.sec.get("user_agent", "") or "")
+    if not demo and ua:
+        filings = FilingWatch(EdgarClient(ua), alert=lambda lvl, sym, text: pending.append((lvl, sym, text)))
+    alpaca = AlpacaData() if (not demo and cfg.alpaca.get("enabled", True)) else None
+    intel = Intel(cfg, engine, tracker, recorder, history, filings, alpaca)
+    intel.pending_alerts = pending
+    return intel
+
+
+def flush_intel_alerts(intel, engine) -> None:
+    while intel.pending_alerts:
+        lvl, sym, text = intel.pending_alerts.pop(0)
+        engine.alert(lvl, sym, text)
+
+
+async def intel_loop(cfg, engine, intel, tracker, symbols_fn) -> None:
+    """Every minute: storage maintenance, mover features; every sec.poll_s: SEC filings; news every news_poll_s."""
+    last_sec = last_news = 0.0
+    while True:
+        try:
+            intel.recorder.maintenance()
+            intel.record_mover_features()
+            now = time.time()
+            syms = symbols_fn()
+            if intel.filings is not None and now - last_sec >= float(cfg.sec.poll_s):
+                last_sec = now
+                await asyncio.to_thread(intel.poll_filings, syms[: int(cfg.sec.max_symbols)])
+                flush_intel_alerts(intel, engine)
+            if intel.alpaca is not None and intel.alpaca.enabled and now - last_news >= float(cfg.alpaca.news_poll_s):
+                last_news = now
+                await asyncio.to_thread(intel.refresh_news, syms[:20])
+        except Exception:  # noqa: BLE001 - background data work must never stop trading
+            log.exception("intel loop failed")
+        await asyncio.sleep(min(60.0, float(cfg.sec.poll_s)))
+
+
+def seed_demo_history(intel, seed: int, n: int = 60) -> None:
+    """Demo only: synthetic past movers so the score panel has something to compare with. Never written to disk."""
+    from .scoring import label_day
+    rnd = random.Random(seed)
+    cats = ["FDA and clinical results", "contracts, partnerships and government or defense awards",
+            "offerings and dilution filings", "no identifiable news", "AI, crypto and other hype themes"]
+    for i in range(n):
+        pc = rnd.uniform(0.8, 8)
+        pct = rnd.uniform(0.3, 2.5)
+        feats = {"pct_up": pct, "price": pc * (1 + pct), "shares_out": rnd.randint(2, 80) * 1_000_000,
+                 "volume": rnd.randint(5, 200) * 1_000_000, "dollar_volume": None, "run_day": rnd.choice([1, 1, 1, 2, 3]),
+                 "run_pct": pct, "retrace": rnd.uniform(0, 0.6), "ext_vwap": rnd.uniform(-0.1, 0.4),
+                 "minutes": rnd.randint(-330, 300), "dilution": rnd.randint(0, 80), "earnings_days": rnd.randint(5, 90),
+                 "catalyst": rnd.choice(cats), "session": rnd.choice(["pre", "regular"]), "sympathy": rnd.random() < 0.2,
+                 "prev_close": pc, "prev_high": pc * 1.05}
+        feats["turnover"] = feats["volume"] / feats["shares_out"]
+        feats["mcap"] = feats["price"] * feats["shares_out"]
+        day = f"2026-{(i % 11) + 1:02d}-{(i % 27) + 1:02d}"
+        intel.history.save_features(day, f"PAST{i}", feats)
+        pmh = pc * (1 + pct)
+        fade = rnd.random() < 0.6 + feats["dilution"] / 400
+        t0 = 1_700_000_000
+        bars = [(t0, pc, pmh, pc, pmh * 0.98, 1000)]
+        low = pmh * (rnd.uniform(0.35, 0.85) if fade else rnd.uniform(0.85, 0.98))
+        high = pmh * (rnd.uniform(1.0, 1.1) if fade else rnd.uniform(1.05, 1.9))
+        bars += [(t0 + 20000, pmh, high, pmh * 0.97, high * 0.98, 1000),       # regular-session high...
+                 (t0 + 20060, high * 0.98, high * 0.98, low, low * 1.02 if fade else high * 0.95, 1000)]   # ...then the low
+        intel.history.save_outcome(day, f"PAST{i}", label_day(bars, pc, pc * 1.05, t0 + 10000, t0 + 40000))
+    intel.demo_history = True
+
+
 # ------------------------------------------------------------------ entry points
 async def run_demo(cfg, symbol: str) -> None:
     from .broker.sim import SimBroker
@@ -414,6 +497,15 @@ async def run_demo(cfg, symbol: str) -> None:
     engine.start_day()
     engine.reconcile()
     engine.alert("info", None, "DEMO MODE: simulated broker and synthetic prices. No orders reach IBKR.")
+    intel = build_intel(cfg, engine, tracker, demo=True)
+    intel.focus = [symbol]
+    seed_demo_history(intel, int(cfg.demo.seed))
+    from .catalyst import classify
+    demo_news = {symbol: ["DEMO Corp announces FDA fast track designation for lead program (synthetic headline)"],
+                 "RUNA": ["RUNA prices $6 million registered direct offering (synthetic headline)"]}
+    for s_, hl in demo_news.items():
+        intel.news[s_] = [{"headline": h} for h in hl]
+        intel.catalyst[s_] = classify(hl)
 
     async def scan_loop():
         while True:
@@ -428,7 +520,7 @@ async def run_demo(cfg, symbol: str) -> None:
     feeds = [demo_feed(broker, s_, px, int(cfg.demo.seed) + i + 1, engine=engine, pause_s=pause)
              for i, (s_, (pc, px)) in enumerate(others.items())]
     await asyncio.gather(demo_feed(broker, symbol, last, int(cfg.demo.seed), engine=engine, pause_s=pause),
-                         *feeds, scan_loop(),
+                         *feeds, scan_loop(), intel_loop(cfg, engine, intel, tracker, lambda: [symbol]),
                          ui_server(engine, [symbol], tracker), guard_loop(engine, float(cfg.guard.interval_s)),
                          update_watch())
 
@@ -458,12 +550,30 @@ async def run_paper(cfg, symbol: str) -> None:
     tracker = MoverTracker(cfg, engine, scanner, MoverStore(cfg.movers.db),
                            subscribe=lambda s: None)            # scanner rows are already subscribed
 
+    async def alpaca_fallback():
+        """SPEC §11: Alpaca's movers screener when the IBKR scanner fails."""
+        a = intel.alpaca
+        if a is None or not a.enabled:
+            return
+        from .alpaca import AlpacaScanner
+        sc = AlpacaScanner(a)
+        try:
+            await asyncio.to_thread(sc.refresh)
+        except Exception:  # noqa: BLE001
+            log.exception("alpaca scanner failed")
+            return
+        for row in sc.poll():
+            if row.prev_close and row.last / row.prev_close - 1 >= Decimal(str(cfg.movers.watch_pct)):
+                broker.subscribe(row.symbol)
+                tracker.add_watch(row.symbol, row.prev_close)
+
     async def scan_loop():
         while True:
             try:
                 await scanner.refresh()
             except Exception:  # noqa: BLE001 - a failed scan must not stop trading
                 log.exception("scanner refresh failed")
+                await alpaca_fallback()
             m = engine._m(symbol)
             if m.prev_close is None and broker.prev_close(symbol):
                 m.set_prev_close(broker.prev_close(symbol))
@@ -489,6 +599,46 @@ async def run_paper(cfg, symbol: str) -> None:
     from .slots import SlotManager
     slots = SlotManager(broker, int(cfg.data.tbt_slots))
     focus_order: list[str] = [symbol]                    # most recently focused first
+
+    intel = build_intel(cfg, engine, tracker, demo=False)
+    intel.focus = focus_order
+    if not cfg.sec.get("user_agent"):
+        engine.alert("info", None, "SEC filing alerts are off: set sec.user_agent (name + email) in config/local.yaml")
+    from .intel import market_bars_for
+    try:
+        n = intel.label_past_days(market_bars_for(tracker.store, intel.recorder.w))
+        if n:
+            log.info("labelled %d past mover days", n)
+    except Exception:  # noqa: BLE001
+        log.exception("labelling past movers failed")
+
+    async def backfill_yesterday():
+        """Next-day backfill (SPEC §12): yesterday's movers' full 1-min day from Alpaca, then label them."""
+        from .alpaca import backfill
+        from .sessions import ET
+        import datetime as _dt
+        if intel.alpaca is None or not intel.alpaca.enabled:
+            return
+        rows = tracker.store.db.execute("SELECT day, symbol FROM movers WHERE mover_since IS NOT NULL").fetchall()
+        today = engine.clock.to_et(engine.now()).date()
+        days: dict = {}
+        for day, sym in rows:
+            if day and day != str(today):
+                days.setdefault(day, []).append(sym)
+        for day, syms in sorted(days.items())[-3:]:
+            done = intel.recorder.w.query("SELECT COUNT(*) FROM hist_bars WHERE source='alpaca' AND symbol IN (%s)"
+                                          % ",".join("?" * len(syms)), tuple(syms))[0][0]
+            if not done:
+                await asyncio.to_thread(backfill, intel.alpaca, intel.recorder.w, syms, _dt.date.fromisoformat(day), ET)
+        intel.label_past_days(market_bars_for(tracker.store, intel.recorder.w))
+
+    def intel_symbols() -> list[str]:
+        out = []
+        for s_ in focus_order[:2] + list(engine.trades) + [w.symbol for w in sorted(
+                tracker.watched.values(), key=lambda w: -w.max_pct) if w.mover_since]:
+            if s_ not in out:
+                out.append(s_)
+        return out
 
     async def slot_loop():
         """Tick-by-tick slots: open positions, then the focused ticker, then the biggest watched movers."""
@@ -516,7 +666,8 @@ async def run_paper(cfg, symbol: str) -> None:
             asyncio.get_event_loop().create_task(load_daily(s))
 
     await asyncio.gather(ui_server(engine, [symbol], tracker, on_focus), guard_loop(engine, float(cfg.guard.interval_s)),
-                         scan_loop(), slot_loop(), update_watch())
+                         scan_loop(), slot_loop(), intel_loop(cfg, engine, intel, tracker, intel_symbols),
+                         backfill_yesterday(), update_watch())
 
 
 def main() -> None:
@@ -527,7 +678,9 @@ def main() -> None:
     ap.add_argument("--config")
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO)
-    cfg = load_config(a.config)
+    from pathlib import Path
+    local = Path(__file__).resolve().parent.parent / "config" / "local.yaml"
+    cfg = load_config(a.config or (local if local.exists() else None))
     if a.symbol:
         a.symbol = a.symbol.strip().upper()
     if a.paper:

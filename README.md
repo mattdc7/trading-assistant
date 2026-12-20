@@ -1,6 +1,6 @@
 # Trading Assistant
 
-Built from [docs/SPEC.md](docs/SPEC.md) (v1.4). **Status: Phase 1 code complete in simulation. Not yet run against IBKR paper.**
+Built from [docs/SPEC.md](docs/SPEC.md) (v1.4). **Status: Phases 1, 3, 4 and 5 built and tested in simulation (Phase 2 partly: tranches still to do). Not yet verified against IBKR paper.**
 
 The trader makes the calls (ticker, direction, risk level, timing). The app sizes the trade, places the
 orders, protects the position, enforces the loss limits, and exits on command or by rule.
@@ -181,3 +181,23 @@ Not yet done:
 - Trend line ends can be dragged past the last candle; handles show on the ends when you hover the line.
 - Right-click a trend line → "Extend line to the right" (or "Stop extending right").
 - Measure stats sit below the box for a drop and above it for a rise.
+
+## Phases 3, 4 and 5 (built 2026-12-19)
+
+| Module | What it does |
+|---|---|
+| `engine/signals.py` | Failed HOD test state machine (front side / back side), parabolic 1-min candle, weakness after a new HOD |
+| `engine/app.py` | Front-side short gate (§5.3, `gates.front_side_short: block / warn / off`), conditional entries (§5.4: T, click trigger, level, entry key; one-shot; expires with its position; none 20:00-4:00, all cancelled at 20:00; Esc disarms), full journal rows (setup tag, stop moves, slippage vs mid, R multiple, MFE/MAE, outcome) |
+| `engine/slots.py` | Tick-by-tick slots: open positions, then the focused ticker, then the biggest movers (`data.tbt_slots`, [VERIFY]) |
+| `engine/orderflow.py` | Trades classified against the quote: buy/sell volume, delta, cumulative delta, 1 s / 5 s / 1 min flow bars, per-second quote imbalance, volume at price, TPO, absorption |
+| `engine/recorder.py` | Storage policy (§12): flow bars kept permanently; raw trades of traded/flagged tickers as gzip CSV for 90 days; borrow (shortable shares) changes; shares-outstanding snapshots; daily disk use; low-space warning; background batch writer |
+| `engine/runs.py` | Multi-day runs: Day N, compounded run %, run high, drawdown, end rules, intraday 50% retrace warning |
+| `engine/alpaca.py` | Alpaca history (next-day backfill of movers), news, fallback movers scanner. Keys from `APCA_API_KEY_ID` / `APCA_API_SECRET_KEY` only; off without them |
+| `engine/macro.py` | Direction-change alerts: delta turning over 5/15/30 min, stair-steps on 1/5 min, VWAP and 9 EMA lost/reclaimed, failed HOD test, rallies on falling volume |
+| `engine/catalyst.py` | Keyword catalyst classifier (spec categories) and sympathy keywords |
+| `engine/sec.py` | SEC EDGAR: new-filing alerts (polled every `sec.poll_s`), shares outstanding, dilution risk score (offerings near market, ATM and its minimum price, in-the-money warrants/convertibles, equity lines and floors, shelf and baby-shelf, cash runway and going concern, deficiency notices, reverse splits, offering cadence), next-earnings estimate. Off until `sec.user_agent` (name + email) is set in `config/local.yaml` |
+| `engine/scoring.py` | Outcome labels per mover day; nearest-neighbour comparison with past movers: percentiles, fade/continuation probabilities, N, confidence, drivers, small-sample flag |
+| `engine/intel.py` | Ties these into the engine, signal log and HUD |
+
+`config/local.yaml` (not committed) is now loaded automatically when it exists.
+The demo's past-mover history is synthetic and marked "DEMO history" in the HUD.

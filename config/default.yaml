@@ -113,6 +113,33 @@ data:                             # SPEC §9, §12
   tbt_slots: 3                    # tick-by-tick tickers at once [VERIFY for this account, §16 test 7]
   slot_refresh_s: 2
 
+storage:                          # SPEC §12 storage policy
+  db: data/market.sqlite          # order-flow bars (kept permanently), borrow, shares outstanding, backfill
+  raw_dir: data/raw               # raw trades of traded/flagged tickers, gzip CSV per day
+  raw_trades_days: 90             # then deleted
+  record_1s: true
+  min_free_pct: 0.20              # warn when the data drive has less free space than this
+
+macro:                            # SPEC §9 direction-change alerts [PLACEHOLDER thresholds]
+  delta_min_share: 0.10           # a delta turn counts when |delta| >= 10% of the window's volume
+  ema_period: 9
+  min_inputs: 2                   # inputs pointing the same way on one candle before an alert
+  cooldown_s: 300
+
+sec:                              # SEC EDGAR (free). The SEC requires a contact in the User-Agent:
+  user_agent: ""                  # set in config/local.yaml, e.g. "TradingAssistant Your Name you@example.com"
+  poll_s: 60                      # new-filing check for focused, traded and mover tickers
+  max_symbols: 15
+
+alpaca:                           # history backfill, news (Benzinga), fallback scanner
+  enabled: true                   # used only when APCA_API_KEY_ID / APCA_API_SECRET_KEY are set
+  news_poll_s: 120
+
+scoring:                          # SPEC §11 mover scoring
+  db: data/movers.sqlite          # same file as the mover tracker
+  k: 25                           # nearest past movers compared
+  min_n: 20                       # below this many labelled movers: small-sample flag
+
 keys:
   debounce_ms: 150                # PLACEHOLDER
 

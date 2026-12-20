@@ -146,6 +146,16 @@ class TickerState:
             self.micro.on_bar(tf, b, price, ts)
         self.micro.on_trade(ts, price, int(size), flow_side, self.reference_high)
 
+    def run_info(self) -> dict | None:
+        """Multi-day run context (SPEC §11): Day N, run %, run high, drawdown, 50% retrace warning."""
+        from ..runs import current_run
+        mp = float(self.cfg.movers.mover_pct) if self.cfg is not None and "movers" in self.cfg else 0.30
+        highs = [x for x in (self.pm_high, self.hod, self.ah_high) if x is not None]
+        try:
+            return current_run(self.daily, self.prev_close, self.last, max(highs) if highs else None, mp)
+        except (KeyError, TypeError, ValueError):
+            return None
+
     def parabolic(self) -> str | None:
         """Why the latest 1-min candle (forming, else the last completed) is parabolic (SPEC §2)."""
         today = [b for b in self.bars_1m.bars if self.day is None or self.clock.to_et(b.t).date() == self.day]

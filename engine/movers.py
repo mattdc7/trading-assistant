@@ -227,6 +227,13 @@ class MoverTracker:
             w.band_touch_ts = ts
             self._signal(w, ts, "halt_band_touch", price, {"upper": bands.upper, "lower": bands.lower})
 
+    def log_signal(self, sym: str, ts: float, kind: str, detail: dict) -> None:
+        """Signals from other modules (micro signals, macro inputs) into the same log, outcomes tracked."""
+        w = self.watched.get(sym)
+        m = self.engine._m(sym)
+        if w is not None and m.last is not None:
+            self._signal(w, ts, kind, m.last, detail)
+
     def _signal(self, w: Watched, ts: float, kind: str, price: Decimal, detail: dict, gap: float = 0) -> None:
         if gap and self.recent:
             last = next((s for s in reversed(self.recent) if s.symbol == w.symbol and s.kind == kind), None)
