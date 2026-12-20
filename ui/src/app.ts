@@ -73,6 +73,7 @@ class ChartView {
   onTool: (msg: string) => void = () => {};
   toolAt = 0;
   syncing = false;
+  vline!: HTMLDivElement;
   sec: number;
 
   constructor(public el: HTMLElement, public tf: TF, symbol: string, onClick: (p: { price?: number; bar?: Bar; ctrl: boolean; shift: boolean }) => void) {
@@ -81,7 +82,8 @@ class ChartView {
       autoSize: true,
       layout: { background: { type: ColorType.Solid, color: "#101418" }, textColor: "#c9d1d9", attributionLogo: true },
       grid: { vertLines: { color: "#1b2229" }, horzLines: { color: "#1b2229" } },
-      crosshair: { mode: CrosshairMode.Normal },
+      // the library's vertical line snaps to bar centres; ours (.vline) follows the mouse exactly
+      crosshair: { mode: CrosshairMode.Normal, vertLine: { visible: false, labelVisible: true } },
       timeScale: { timeVisible: tf !== "1d", secondsVisible: tf === "5s", rightOffset: 8 },
     });
     createTextWatermark(this.chart.panes()[0], {
@@ -103,6 +105,11 @@ class ChartView {
           const p = ln.options().price;
           if (p < minValue) minValue = p;
           if (p > maxValue) maxValue = p;
+        }
+        // % lines from the session high: show every one above the candles' low plus the next one below it
+        const revs = [...this.lines.entries()].filter(([k]) => k.startsWith("rev")).map(([, l]) => l.options().price).sort((a, b) => b - a);
+        for (const p of revs) {
+          if (p < minValue) { minValue = p; break; }
         }
         return { ...res, priceRange: { minValue, maxValue } };
       },
@@ -130,6 +137,10 @@ class ChartView {
     this.xhair = document.createElement("div");
     this.xhair.className = "xhair hidden";
     el.appendChild(this.xhair);
+    this.vline = document.createElement("div");
+    this.vline.className = "vline hidden";
+    el.appendChild(this.vline);
+    el.addEventListener("mouseleave", () => { this.vline.classList.add("hidden"); this.onCrosshair(null, null); });
 
     // ---- pointer: drag drawings, measure corners and the app's lines (risk level, stops, target)
     el.addEventListener("mousedown", (e) => {
@@ -217,12 +228,16 @@ class ChartView {
           this.drawMeasure();
         }
       }
-      if (this.syncing) return;                              // moved by another chart: don't echo back
+      // Only real mouse moves are shared. A crosshair set by another chart (no sourceEvent) used to echo back
+      // and pull the hovered chart's line to the other chart's bar time: the jumpy vertical line.
+      if (this.syncing || !param.sourceEvent) return;
       this.xhair.classList.add("hidden");                    // the mouse is on this chart
-      if (!param.point) return this.onCrosshair(null, null);
+      if (!param.point) { this.vline.classList.add("hidden"); return this.onCrosshair(null, null); }
+      this.vline.style.left = `${param.point.x}px`;
+      this.vline.classList.toggle("hidden", param.point.x > this.chart.timeScale().width());
       const price = this.candles.coordinateToPrice(param.point.y) as number | null;
-      const time = (param.time as number | undefined) ?? (this.chart.timeScale().coordinateToTime(param.point.x) as number | null);
-      this.onCrosshair(time ?? null, price);
+      const time = this.xt(param.point.x) ?? (param.time as number | undefined) ?? null;
+      this.onCrosshair(time, price);
     });
     this.chart.subscribeClick((param) => {
       const ev = param.sourceEvent;
@@ -250,6 +265,9 @@ class ChartView {
       }
       const t = time === null ? null : this.snap(time);
       const range = this.chart.timeScale().getVisibleRange();
+      const x = time === null ? null : this.tx(time);
+      const inView = x !== null && x >= 0 && x <= this.chart.timeScale().width();
+      if (inView) { this.vline.style.left = `${x}px`; this.vline.classList.remove("hidden"); } else this.vline.classList.add("hidden");
       if (t === null || price === null || !this.data.length || !range || t < (range.from as number) || t > (range.to as number)) {
         this.chart.clearCrosshairPosition();
       } else {
@@ -848,7 +866,7 @@ class App {
       v.line("luld_up", s.halt?.upper, "#ff1744", `halt ${s.halt?.label ?? ""}${rTag(s.halt?.upper)}`, LineStyle.Dashed, 2);
       v.line("luld_dn", s.halt?.lower, "#ff1744", `halt ${s.halt?.label ?? ""}${rTag(s.halt?.lower)}`, LineStyle.Dashed, 2);
       (m.reversion || []).forEach(([pct, price]: [number, number], i: number) =>
-        v.line(`rev${i}`, price, REV_COLORS[i % REV_COLORS.length], `-${Math.round(pct * 100)}%`, LineStyle.SparseDotted));
+        v.line(`rev${i}`, price, REV_COLORS[i % REV_COLORS.length], `-${Math.round(pct * 100)}% ${m.reversion_from ?? ""}`, LineStyle.SparseDotted));
       const pos = s.position;
       const keep = new Set<string>();
       if (pos) {

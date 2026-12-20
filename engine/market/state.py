@@ -272,8 +272,20 @@ class TickerState:
             return (h - self.last) / h
         return None
 
+    @property
+    def session_high(self) -> tuple[Decimal | None, str]:
+        """The current session's high for the % lines (trader 2026-12-20): PM high in pre-market, HOD in regular
+        hours, AH high after 16:00 and overnight (the regular HOD until the first after-hours print)."""
+        if self.session is Session.PRE:
+            return self.pm_high, "PM high"
+        if self.session in (Session.AFTER, Session.OVERNIGHT) and self.ah_high is not None:
+            return self.ah_high, "AH high"
+        if self.hod is not None:
+            return self.hod, "HOD"
+        return self.pm_high, "PM high"
+
     def reversion_levels(self, tiers) -> list[tuple[Decimal, Decimal]]:
-        h = self.reference_high
+        h = self.session_high[0]
         if h is None:
             return []
         return [(D(t), h * (1 - D(t))) for t in tiers]
@@ -294,4 +306,5 @@ class TickerState:
             "pct_up": f(self.pct_up_on_day),
             "pct_down_from_high": f(self.pct_down_from_high),
             "reversion": [[float(t), float(p)] for t, p in self.reversion_levels(tiers)],
+            "reversion_from": self.session_high[1],
         }

@@ -32,8 +32,10 @@ def test_session_levels_kept_separate(cfg):
     assert m.reference_high == Dec("5.80")                   # HOD from 9:30
     m.on_trade(et_ts(16, 30), "7.00", 100)
     assert m.ah_high == Dec("7.00") and m.reference_high == Dec("5.80")   # AH keeps the regular HOD
+    # % lines follow the current session's high (trader 2026-12-20): the AH high after 16:00
     levels = dict((float(t), p) for t, p in m.reversion_levels([0.1, 0.5]))
-    assert levels[0.1] == Dec("5.220") and levels[0.5] == Dec("2.900")
+    assert levels[0.1] == Dec("6.300") and levels[0.5] == Dec("3.500")
+    assert m.session_high == (Dec("7.00"), "AH high")
 
 
 def test_bars(cfg):
