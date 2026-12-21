@@ -78,6 +78,10 @@ export class KeyRouter {
     if (ct && code === "KeyF") return { kind: "flip" };          // starts a flip: you still pick the level and press Enter
     if (ct && code === "KeyG") return { kind: "guard_ack" };
     if (ct) return null;
+    // Shift versions of the Ctrl keys that don't clash with anything (trader request 2026-12-21); Ctrl still works
+    if (sh && !a && code === "KeyX") return { kind: "panic", all: false };
+    if (sh && !a && code === "Digit5") return { kind: "target", r: 5 };
+    if (sh && !a && code === "KeyG") return { kind: "guard_ack" };
     // entries: two keys
     if (code === "KeyS" && (sh || a)) return { kind: "enter", side: "short", big: sh && !a };
     if (code === "KeyF" && (sh || a)) return { kind: "enter", side: "long", big: sh && !a };
@@ -113,8 +117,8 @@ export const HOTKEY_HELP: [string, string][] = [
   ["Shift+S / A+S", "Big short / normal short"], ["Shift+F / A+F", "Big long / normal long"],
   ["B", "Stop to break-even"], ["1 / 2 / 3", "Stop to 1R / 2R / 3R"], ["G", "Slide stop one step"],
   ["R / Shift+R", "Sell or cover 1/2 / 1/4"], ["A+R", "Close the focused ticker"],
-  ["Ctrl+1 / 2 / 3, Shift+click", "Target at 1R / 2R / 3R / clicked price"], ["V", "Cycle target size"],
+  ["Ctrl+1 / 2 / 3, Shift+5, Shift+click", "Target at 1R / 2R / 3R / 5R / clicked price"], ["V", "Cycle target size"],
   ["T, click, level, entry key", "Conditional entry: fires when price trades through the trigger"],
   ["Esc", "Clear level, cancel unfilled entry, clear targets, disarm triggers (never stops)"],
-  ["Ctrl+X / Ctrl+Shift+X", "Panic: this ticker / every ticker"], ["F12", "Toggle this panel"],
+  ["Shift+X / Ctrl+Shift+X", "Panic: this ticker / every ticker"], ["Shift+G", "Acknowledge a position-guard warning"], ["F12", "Toggle this panel"],
 ];

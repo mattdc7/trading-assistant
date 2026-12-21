@@ -233,3 +233,13 @@ The demo's past-mover history is synthetic and marked "DEMO history" in the HUD.
 - **Fees**: IBKR reports one commission total. SEC (Section 31, $20.60 per $1M on sells) and FINRA TAF ($0.000195/share, max $9.79) are estimated and split out; the rest is shown as commission. Locates and ECN show 0 on IBKR (no per-trade locates, no ECN line items).
 - A chart thumbnail is saved to `data/thumbs/` when a trade closes.
 - "slip" in the Trades log is slippage only: the fill against the price when the order was sent (stops: against the stop price). It is not the trade's total loss.
+
+## Chart and journal additions (trader request 2026-12-21)
+
+- **Chart toolbar** (each chart): timeframes 5 sec, 1, 5, 15 min, Daily; **Vol profile** (gray volume-at-price bars for the candles on screen; exact from tick data, else spread over each candle's range); **Footprint** (sold at the bid × bought at the ask at each price per candle, 3:1 imbalances highlighted, POC outlined, delta under the candle; zoom in to read the numbers; only candles the app streamed have it); **✕** closes that chart so the other gets the width, **+ chart** brings it back.
+- **5 and 15-min charts** span several days (IBKR 5-min history, extended hours).
+- **Session shading**: pre-market blue, after hours purple, overnight dark, regular hours plain.
+- **Trades button**: the popup's ✕ works; while it's open every entry (filled circle) and exit (ring) is drawn on the charts with its label and price, one colour per trade.
+- **Scanner** heading above the movers table with the source, last scan time and errors. Trades and Alerts scroll separately.
+- **Hotkeys**: Shift+X panic this ticker, Shift+5 target 5R, Shift+G guard OK (the Ctrl versions still work). Ctrl stays for targets 1-3R and Flip because Shift already does something there.
+- **Journal**: Day sheet starts with Date and Setup and ends with chart links (whole day and each trade, saved after each trade and at 16:05 / 20:05 ET). Setup is filled automatically from the day type (FGD, SGD, OEGD, OEGU, GnC, FRD; thresholds in `setups` in the config) and can be corrected. Tickers tab is grouped Ticker → Setup → Pre-market → Regular hours → Close → After hours → Volume → Borrow → Trade, with % at PM high, open, HOD, % down from HOD, % at close and % close from HOD. Calendar days are tinted green/red and hovering the ticker count lists them. **Account growth** tab: the virtual balance after every trade, return and max drawdown.

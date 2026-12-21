@@ -119,6 +119,9 @@ class OrderFlow:
         self.anchor = None
         self.completed: list[tuple[str, FlowBar]] = []
         self.last_qimb: float | None = None
+        # footprint: 1-min bar start -> price -> [bought at ask, sold at bid, between] (trader request 2026-12-21)
+        self.fp: dict[int, dict[Decimal, list[int]]] = {}
+        self.fp_keep = 1500
 
     def reset_session(self, anchor) -> None:
         """Cumulative delta restarts with the VWAP anchor (4:00, 9:30, 16:00, 20:00)."""
@@ -146,6 +149,11 @@ class OrderFlow:
             self.cum_delta -= size
             self.vap[price][1] += size
         self.tpo[price].add(int(ts) // 60)
+        t = int(ts) - int(ts) % 60
+        cell = self.fp.setdefault(t, {}).setdefault(price, [0, 0, 0])
+        cell[0 if side == "buy" else 1 if side == "sell" else 2] += int(size)
+        if len(self.fp) > self.fp_keep:
+            del self.fp[next(iter(self.fp))]
         self.completed = []
         for name, fb in (("1s", self.sec), ("5s", self.b5), ("1m", self.m1)):
             done = fb.on_trade(ts, price, int(size), side)
@@ -218,3 +226,8 @@ class OrderFlow:
                 "imbalance_1m": None if imb is None else round(imb, 2),
                 "absorption": self.absorption(now),
                 "poc": None if self.point_of_control() is None else float(self.point_of_control())}
+
+
+def footprint_rows(cells: dict) -> list[list]:
+    """[[price, buy, sell, other], ...] lowest price first, for the UI."""
+    return [[float(p), v[0], v[1], v[2]] for p, v in sorted(cells.items())]

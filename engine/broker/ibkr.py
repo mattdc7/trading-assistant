@@ -245,6 +245,24 @@ class IBKRPaperAdapter(BrokerAdapter):
             out.append((int(d.timestamp()), b.open, b.high, b.low, b.close, int(b.volume or 0)))
         return out
 
+    async def multiday_history(self, symbol: str, days: int = 5) -> list[dict]:
+        bars = await self.ib.reqHistoricalDataAsync(self.contract(symbol), endDateTime="", durationStr=f"{days + 1} D",
+                                                    barSizeSetting="5 mins", whatToShow="TRADES", useRTH=False,
+                                                    formatDate=2)
+        today = dt.datetime.now(ET).date()
+        out = []
+        for b in bars or []:
+            d = b.date if isinstance(b.date, dt.datetime) else None
+            if d is None:
+                continue
+            if d.tzinfo is None:
+                d = d.replace(tzinfo=dt.timezone.utc)
+            if d.astimezone(ET).date() >= today:
+                continue
+            out.append({"time": int(d.timestamp()), "open": b.open, "high": b.high, "low": b.low, "close": b.close,
+                        "volume": int(b.volume or 0)})
+        return out
+
     async def daily_history(self, symbol: str) -> list[dict]:
         bars = await self.ib.reqHistoricalDataAsync(self.contract(symbol), endDateTime="", durationStr="1 Y",
                                                     barSizeSetting="1 day", whatToShow="TRADES", useRTH=True)

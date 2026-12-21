@@ -10,7 +10,13 @@ const WS_URL = "ws://127.0.0.1:8766";
 const REV_COLORS = ["#90caf9", "#1e88e5", "#e040fb", "#00e5a0", "#ff6d00", "#bcaaa4"];
 const VWAP_COLOR = "#f5c542";
 
-type Bar = { time: number; open: number; high: number; low: number; close: number };
+type Bar = { time: number; open: number; high: number; low: number; close: number; volume?: number };
+/** Footprint cells of one bar: [price, bought at the ask, sold at the bid, between]. */
+type FpRow = [number, number, number, number];
+/** A circle on the chart for an entry or exit (epoch seconds). */
+type Marker = { t: number; price: number; label: string; color: string; entry: boolean };
+const TRADE_COLORS = ["#ffd54f", "#4fc3f7", "#f06292", "#aed581", "#ba68c8", "#ff8a65", "#4db6ac", "#e0e0e0"];
+const tradeColor = (n: number) => TRADE_COLORS[(n - 1) % TRADE_COLORS.length];
 type Snapshot = any; // shape defined by engine.snapshot() in engine/app.py
 
 // ---------------------------------------------------------------- time: show Eastern Time on the axis
@@ -26,9 +32,10 @@ function etOffset(t: number): number {
 const ct = (t: number) => (t + etOffset(t)) as UTCTimestamp;
 
 // ---------------------------------------------------------------- chart panel
-type TF = "5s" | "1m" | "15m" | "1d";
-const TF_SEC: Record<TF, number> = { "5s": 5, "1m": 60, "15m": 900, "1d": 86400 };
-const TF_LABEL: Record<TF, string> = { "5s": "5 sec", "1m": "1 min", "15m": "15 min", "1d": "Daily" };
+type TF = "5s" | "1m" | "5m" | "15m" | "1d";
+const TF_SEC: Record<TF, number> = { "5s": 5, "1m": 60, "5m": 300, "15m": 900, "1d": 86400 };
+const TF_LABEL: Record<TF, string> = { "5s": "5 sec", "1m": "1 min", "5m": "5 min", "15m": "15 min", "1d": "Daily" };
+const TFS: TF[] = ["5s", "1m", "5m", "15m", "1d"];
 /** A drawing shared by every chart of the ticker. Times are chart (ET) seconds. */
 type Drawing = { id: number; kind: "hline"; price: number } | { id: number; kind: "trend"; t1: number; p1: number; t2: number; p2: number; ext?: boolean };
 type Measure = { t1: number; p1: number; t2: number; p2: number };
@@ -75,12 +82,23 @@ class ChartView {
   syncing = false;
   vline!: HTMLDivElement;
   sec: number;
+  ep: number[] = [];                 // each bar's start in epoch seconds (data[] holds chart/ET times)
+  under: HTMLCanvasElement;          // behind the candles: session shading, volume profile
+  over: HTMLCanvasElement;           // in front: footprint numbers, trade circles
+  fpOn = false;
+  profileOn = true;
+  markers: Marker[] = [];
+  getFp: (t: number) => FpRow[] | undefined = () => undefined;
+  ovAt = 0;
+  ovDirty = true;
+  dead = false;
 
   constructor(public el: HTMLElement, public tf: TF, symbol: string, onClick: (p: { price?: number; bar?: Bar; ctrl: boolean; shift: boolean }) => void) {
     this.sec = TF_SEC[tf];
     this.chart = createChart(el, {
       autoSize: true,
-      layout: { background: { type: ColorType.Solid, color: "#101418" }, textColor: "#c9d1d9", attributionLogo: true },
+      // transparent: the session shading and volume profile are drawn on a canvas behind the candles
+      layout: { background: { type: ColorType.Solid, color: "rgba(0,0,0,0)" }, textColor: "#c9d1d9", attributionLogo: true },
       grid: { vertLines: { color: "#1b2229" }, horzLines: { color: "#1b2229" } },
       // the library's vertical line snaps to bar centres; ours (.vline) follows the mouse exactly
       crosshair: { mode: CrosshairMode.Normal, vertLine: { visible: false, labelVisible: true } },
@@ -95,7 +113,7 @@ class ChartView {
       // keep session levels, the risk level and stops on screen (pullback tiers and far halt bands are left out)
       autoscaleInfoProvider: (original: () => any) => {
         const res = original();
-        if (!res || this.tf === "1d") return res;
+        if (!res || this.tf === "1d" || this.fpOn) return res;      // footprint: candles only, so the cells are readable
         let { minValue, maxValue } = res.priceRange;
         // Only the candles and the session levels (PM/HOD/LOD/AH) size the chart, so it doesn't jump when
         // the R lines, risk level or target move; those lines just move over a steady scale.
@@ -129,7 +147,22 @@ class ChartView {
     this.svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     this.svg.setAttribute("class", "trends");
     el.appendChild(this.svg);
-    const frame = () => { this.drawTrends(); if (this.measure) this.drawMeasure(); requestAnimationFrame(frame); };
+    this.under = document.createElement("canvas");
+    this.under.className = "under";
+    el.insertBefore(this.under, el.firstChild);
+    this.chart.chartElement().style.position = "relative";
+    this.chart.chartElement().style.zIndex = "1";
+    this.over = document.createElement("canvas");
+    this.over.className = "over";
+    el.appendChild(this.over);
+    const frame = () => {
+      if (this.dead) return;
+      this.drawTrends();
+      if (this.measure) this.drawMeasure();
+      const now = performance.now();
+      if (this.ovDirty || now - this.ovAt > 250) { this.ovAt = now; this.ovDirty = false; try { this.drawOverlays(); } catch { /* chart not ready */ } }
+      requestAnimationFrame(frame);
+    };
     requestAnimationFrame(frame);
     this.menu = document.createElement("div");
     this.menu.className = "ctxmenu hidden";
@@ -215,7 +248,7 @@ class ChartView {
       e.stopPropagation();
     }, true);
 
-    this.chart.timeScale().subscribeVisibleLogicalRangeChange(() => this.drawMeasure());
+    this.chart.timeScale().subscribeVisibleLogicalRangeChange(() => { this.drawMeasure(); this.ovDirty = true; });
     this.chart.subscribeCrosshairMove((param) => {
       const bar = param.time !== undefined && param.point ? (param.seriesData.get(this.candles) as Bar | undefined) : undefined;
       if (!bar || bar.high === undefined) this.tip.classList.add("hidden");
@@ -251,6 +284,197 @@ class ChartView {
   }
 
   snap(t: number): number { return t - (((t % this.sec) + this.sec) % this.sec); }
+
+  destroy() { this.dead = true; this.chart.remove(); }
+
+  // ---------------------------------------------------------------- overlays (trader request 2026-12-21)
+  /** Footprint of bar i: the 1-min cells it covers merged by price, or undefined without tick data. */
+  fpFor(i: number): FpRow[] | undefined {
+    if (this.tf === "5s" || this.tf === "1d") return undefined;
+    const t0 = this.ep[i];
+    if (t0 === undefined) return undefined;
+    const n = this.sec / 60;
+    if (n === 1) return this.getFp(t0);
+    const m = new Map<number, FpRow>();
+    for (let k = 0; k < n; k++) {
+      for (const r of this.getFp(t0 + k * 60) || []) {
+        const c = m.get(r[0]);
+        if (c) { c[1] += r[1]; c[2] += r[2]; c[3] += r[3]; } else m.set(r[0], [r[0], r[1], r[2], r[3]]);
+      }
+    }
+    return m.size ? [...m.values()] : undefined;
+  }
+
+  drawOverlays() {
+    const dpr = window.devicePixelRatio || 1;
+    const W = this.el.clientWidth, H = this.el.clientHeight;
+    for (const c of [this.under, this.over]) {
+      if (c.width !== Math.round(W * dpr) || c.height !== Math.round(H * dpr)) {
+        c.width = Math.round(W * dpr); c.height = Math.round(H * dpr);
+        c.style.width = `${W}px`; c.style.height = `${H}px`;
+      }
+    }
+    const u = this.under.getContext("2d")!, o = this.over.getContext("2d")!;
+    u.setTransform(dpr, 0, 0, dpr, 0, 0); o.setTransform(dpr, 0, 0, dpr, 0, 0);
+    u.clearRect(0, 0, W, H); o.clearRect(0, 0, W, H);
+    const ts = this.chart.timeScale();
+    const pw = ts.width(), ph = this.chart.paneSize(0).height;
+    const n = this.data.length, vr = ts.getVisibleLogicalRange();
+    const c0 = ts.logicalToCoordinate(0 as any), c1 = ts.logicalToCoordinate(1 as any);
+    if (!n || !vr || c0 === null || c1 === null || !pw || !ph) return;
+    const sp = c1 - c0, xOf = (i: number) => c0 + i * sp;
+    const i0 = Math.max(0, Math.floor(vr.from)), i1 = Math.min(n - 1, Math.ceil(vr.to));
+    u.save(); u.beginPath(); u.rect(0, 0, pw, ph); u.clip();
+    o.save(); o.beginPath(); o.rect(0, 0, pw, ph); o.clip();
+    // ---- session shading: pre-market blue, after hours purple, overnight darker; regular hours plain
+    if (this.tf !== "1d") {
+      const kind = (t: number) => { const s = ((t % 86400) + 86400) % 86400; return s < 14400 || s >= 72000 ? 3 : s < 34200 ? 1 : s < 57600 ? 0 : 2; };
+      const fill = ["", "rgba(56,104,190,0.13)", "rgba(132,76,190,0.13)", "rgba(20,24,40,0.45)"];
+      let start = i0, k = kind(this.data[i0].time);
+      for (let i = i0 + 1; i <= i1 + 1; i++) {
+        const kk = i <= i1 ? kind(this.data[i].time) : -1;
+        if (kk !== k) {
+          if (k > 0) { u.fillStyle = fill[k]; u.fillRect(xOf(start) - sp / 2, 0, (i - start) * sp, ph); }
+          start = i; k = kk;
+        }
+      }
+    }
+    const top = this.candles.coordinateToPrice(0) as number | null, bot = this.candles.coordinateToPrice(ph) as number | null;
+    if (top === null || bot === null || top <= bot) { u.restore(); o.restore(); this.drawMarkers(o, pw); return; }
+    const pxPer = ph / (top - bot);
+    const nice = [0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10];
+    const stepFor = (minPx: number) => nice.find((s) => s * pxPer >= minPx) ?? 10;
+    // ---- volume profile of the visible bars (exact from footprint cells, else spread over the bar's range)
+    if (this.profileOn && this.tf !== "1d") {
+      const step = stepFor(4);
+      const vol = new Map<number, number>();
+      const add = (p: number, v: number) => { const b = Math.floor(p / step + 1e-9); vol.set(b, (vol.get(b) ?? 0) + v); };
+      for (let i = i0; i <= i1; i++) {
+        const fp = this.fpFor(i), b = this.data[i];
+        if (fp) { for (const r of fp) add(r[0], r[1] + r[2] + r[3]); continue; }
+        const v = b.volume ?? 0;
+        if (!v) continue;
+        const lo = Math.floor(b.low / step + 1e-9), hi = Math.floor(b.high / step + 1e-9), cnt = hi - lo + 1;
+        for (let q = lo; q <= hi; q++) vol.set(q, (vol.get(q) ?? 0) + v / cnt);
+      }
+      let max = 0, poc = 0;
+      for (const [q, v] of vol) if (v > max) { max = v; poc = q; }
+      if (max > 0) {
+        const wMax = pw * 0.22;
+        for (const [q, v] of vol) {
+          const y1 = this.candles.priceToCoordinate(q * step) as number | null, y2 = this.candles.priceToCoordinate((q + 1) * step) as number | null;
+          if (y1 === null || y2 === null) continue;
+          const w = (v / max) * wMax;
+          u.fillStyle = q === poc ? "rgba(225,225,225,0.30)" : "rgba(200,205,210,0.15)";
+          u.fillRect(pw - w, Math.min(y1, y2) + 0.5, w, Math.max(1, Math.abs(y1 - y2) - 1));
+        }
+      }
+    }
+    u.restore();
+    // ---- footprint: sold at bid x bought at ask per price, imbalances, POC, delta under the bar
+    if (this.fpOn) {
+      if (this.tf === "5s" || this.tf === "1d") this.hint(o, "Footprint works on the 1, 5 and 15-min charts");
+      else {
+        const text = sp >= 64;
+        const step = stepFor(text ? 13 : 3);
+        let any = false;
+        o.font = "10px ui-monospace, Consolas, monospace";
+        o.textBaseline = "middle";
+        const k = (x: number) => (x >= 10000 ? `${Math.round(x / 1000)}k` : x >= 1000 ? `${(x / 1000).toFixed(1)}k` : `${x}`);
+        for (let i = i0; i <= i1; i++) {
+          const fp = this.fpFor(i);
+          if (!fp) continue;
+          any = true;
+          const cells = new Map<number, [number, number]>();
+          for (const r of fp) {
+            const q = Math.floor(r[0] / step + 1e-9), c = cells.get(q) ?? [0, 0];
+            c[0] += r[2] + r[3] / 2; c[1] += r[1] + r[3] / 2;          // [sold, bought]; between-trades split
+            cells.set(q, c);
+          }
+          let max = 0, poc = 0, delta = 0;
+          for (const [q, [sl, bt]] of cells) { delta += bt - sl; if (sl + bt > max) { max = sl + bt; poc = q; } }
+          const w = Math.max(3, sp * 0.9), x0 = xOf(i) - w / 2;
+          for (const [q, [sl, bt]] of cells) {
+            const ya = this.candles.priceToCoordinate((q + 1) * step) as number | null, yb = this.candles.priceToCoordinate(q * step) as number | null;
+            if (ya === null || yb === null) continue;
+            const h = Math.max(1, yb - ya - 1), a = 0.12 + 0.5 * ((sl + bt) / max);
+            o.fillStyle = bt >= sl ? `rgba(38,166,154,${a.toFixed(2)})` : `rgba(239,83,80,${a.toFixed(2)})`;
+            o.fillRect(x0, ya + 0.5, w, h);
+            if (q === poc) { o.strokeStyle = "#e3b341"; o.lineWidth = 1; o.strokeRect(x0 + 0.5, ya + 1, w - 1, h - 1); }
+            if (!text) continue;
+            const buyImb = bt >= 3 * Math.max(1, sl), sellImb = sl >= 3 * Math.max(1, bt);
+            o.fillStyle = sellImb ? "#ff8a80" : "#e6edf3";
+            o.textAlign = "right";
+            o.fillText(k(Math.round(sl)), x0 + w / 2 - 4, ya + h / 2 + 0.5);
+            o.fillStyle = "#7d8590"; o.textAlign = "center"; o.fillText("×", x0 + w / 2, ya + h / 2 + 0.5);
+            o.fillStyle = buyImb ? "#69f0ae" : "#e6edf3";
+            o.textAlign = "left";
+            o.fillText(k(Math.round(bt)), x0 + w / 2 + 4, ya + h / 2 + 0.5);
+          }
+          const yl = this.candles.priceToCoordinate(this.data[i].low) as number | null;
+          if (yl !== null && sp >= 30) {
+            o.textAlign = "center";
+            o.fillStyle = delta >= 0 ? "#69f0ae" : "#ff8a80";
+            o.fillText(`Δ${delta >= 0 ? "+" : "−"}${k(Math.abs(Math.round(delta)))}`, xOf(i), yl + 10);
+          }
+        }
+        if (!any) this.hint(o, "Footprint: no trade-by-trade data on these candles (it builds from when the app streams this ticker)");
+        else if (!text) this.hint(o, "Footprint: zoom in (mouse wheel) to read sold × bought at each price");
+      }
+    }
+    o.restore();
+    this.drawMarkers(o, pw);
+  }
+
+  hint(o: CanvasRenderingContext2D, msg: string) {
+    o.font = "11px system-ui, sans-serif"; o.textAlign = "left"; o.textBaseline = "top";
+    const w = o.measureText(msg).width + 10;
+    o.fillStyle = "rgba(16,20,24,0.85)"; o.fillRect(6, 6, w, 17);
+    o.fillStyle = "#e3b341"; o.fillText(msg, 11, 8);
+  }
+
+  /** Entry (filled) and exit (ring) circles with the trade label and price; each trade has its own colour. */
+  drawMarkers(o: CanvasRenderingContext2D, pw: number) {
+    if (!this.markers.length) return;
+    const placed: [number, number, number, number][] = [];
+    o.font = "bold 11px ui-monospace, Consolas, monospace"; o.textBaseline = "middle"; o.textAlign = "left";
+    for (const mk of this.markers) {
+      const x = this.tx(ct(mk.t)), y = this.candles.priceToCoordinate(mk.price) as number | null;
+      if (x === null || y === null || x < -10 || x > pw + 10) continue;
+      o.beginPath(); o.arc(x, y, 5, 0, Math.PI * 2);
+      if (mk.entry) { o.fillStyle = mk.color; o.fill(); o.strokeStyle = "#0b0e11"; o.lineWidth = 1.5; o.stroke(); }
+      else { o.strokeStyle = mk.color; o.lineWidth = 2.5; o.stroke(); }
+      const txt = `${mk.label} ${mk.price.toFixed(2)}`;
+      const w = o.measureText(txt).width + 6;
+      let ly = y;
+      for (let tries = 0; tries < 6 && placed.some(([px, py, pw2, ph2]) => x + 8 < px + pw2 && x + 8 + w > px && ly - 7 < py + ph2 && ly + 7 > py); tries++) ly += 14;
+      placed.push([x + 8, ly - 7, w, 14]);
+      o.fillStyle = "rgba(11,14,17,0.85)"; o.fillRect(x + 8, ly - 7, w, 14);
+      o.fillStyle = mk.color; o.fillText(txt, x + 11, ly + 0.5);
+    }
+  }
+
+  /** The chart as a PNG with the shading, profile, footprint and trade circles (the library's own picture has none). */
+  composeShot(maxW = 0): string {
+    const shot = this.chart.takeScreenshot();
+    const scale = maxW && shot.width > maxW ? maxW / shot.width : 1;
+    const c = document.createElement("canvas");
+    c.width = Math.round(shot.width * scale); c.height = Math.round(shot.height * scale);
+    const g = c.getContext("2d")!;
+    g.fillStyle = "#101418"; g.fillRect(0, 0, c.width, c.height);
+    g.drawImage(this.under, 0, 0, c.width, c.height);
+    g.drawImage(shot, 0, 0, c.width, c.height);
+    g.drawImage(this.over, 0, 0, c.width, c.height);
+    return c.toDataURL("image/png");
+  }
+
+  setFootprint(on: boolean) {
+    this.fpOn = on;
+    this.candles.applyOptions(on
+      ? { upColor: "rgba(38,166,154,0.28)", downColor: "rgba(239,83,80,0.28)", wickUpColor: "rgba(38,166,154,0.5)", wickDownColor: "rgba(239,83,80,0.5)" }
+      : { upColor: "#26a69a", downColor: "#ef5350", wickUpColor: "#26a69a", wickDownColor: "#ef5350" });
+    this.ovDirty = true;
+  }
 
   /** Show the crosshair where another chart's cursor is (same time and price). */
   showCrosshair(time: number | null, price: number | null) {
@@ -500,7 +724,9 @@ class ChartView {
 
   // ---------------------------------------------------------------- data
   setBars(bars: Bar[]) {
+    this.ep = bars.map((b) => b.time);
     this.data = bars.map((b) => ({ ...b, time: ct(b.time) }));
+    this.ovDirty = true;
     this.candles.setData(this.data as any);
     this.renderDrawings();
     this.drawMeasure();
@@ -512,7 +738,7 @@ class ChartView {
     const last = this.data[this.data.length - 1];
     if (last && bar.time < last.time) return;
     if (last && bar.time === last.time) this.data[this.data.length - 1] = bar;
-    else this.data.push(bar);
+    else { this.data.push(bar); this.ep.push(b.time); }
     this.candles.update(bar as any);
   }
 
@@ -560,7 +786,7 @@ function aggregateBars(bars: Bar[], sec: number): Bar[] {
   for (const b of bars) {
     const t = sec === 86400 ? etMidnight(b.time) : b.time - (b.time % sec);
     const o = out[out.length - 1];
-    if (o && o.time === t) { o.high = Math.max(o.high, b.high); o.low = Math.min(o.low, b.low); o.close = b.close; }
+    if (o && o.time === t) { o.high = Math.max(o.high, b.high); o.low = Math.min(o.low, b.low); o.close = b.close; o.volume = (o.volume ?? 0) + (b.volume ?? 0); }
     else if (!o || t > o.time) out.push({ ...b, time: t });
   }
   return out;
@@ -586,7 +812,15 @@ class App {
   flipMode = false;          // choosing the risk level for a flip
   showPnl = false;           // today's P&L is hidden until clicked
   panelTf: TF[] = ["1m", "5s"];
-  raw = { b5s: [] as Bar[], b1m: [] as Bar[], d1: [] as Bar[], vwap: [] as any[] };
+  raw = { b5s: [] as Bar[], b1m: [] as Bar[], d1: [] as Bar[], m5: [] as Bar[], vwap: [] as any[] };
+  fp = new Map<number, FpRow[]>();          // footprint cells per 1-min bar (epoch start) of the focused ticker
+  panelFp = [false, false];
+  panelProfile = [true, true];
+  hiddenPanel: number | null = null;
+  sessMarkers: Marker[] = [];
+  sessTimer = 0;
+  pending = new Map<number, (m: any) => void>();
+  shotSlots = new Set<string>();
   drawings = new Map<string, Drawing[]>();   // per ticker, shared by every chart
   drawSeq = 1;
 
@@ -613,18 +847,32 @@ class App {
     this.buildHelp();
     document.querySelectorAll<HTMLElement>(".tabs").forEach((bar) => {
       const i = Number(bar.dataset.p);
-      bar.innerHTML = (["5s", "1m", "15m", "1d"] as TF[]).map((tf) => `<button data-tf="${tf}">${TF_LABEL[tf]}</button>`).join("");
-      bar.querySelectorAll<HTMLButtonElement>("button").forEach((b) => (b.onclick = () => { b.blur(); this.setPanelTf(i, b.dataset.tf as TF); }));
+      bar.innerHTML = TFS.map((tf) => `<button data-tf="${tf}">${TF_LABEL[tf]}</button>`).join("") +
+        `<span class="sp"></span><button class="tog" data-tog="profile" title="Volume at each price for the candles on screen">Vol profile</button>` +
+        `<button class="tog" data-tog="fp" title="Footprint: sold at the bid × bought at the ask at each price in each candle">Footprint</button>` +
+        `<button class="restore hidden" title="Show the other chart again">+ chart</button>` +
+        `<button class="pclose" title="Close this chart (the other one gets the space)">✕</button>`;
+      bar.querySelectorAll<HTMLButtonElement>("button[data-tf]").forEach((b) => (b.onclick = () => { b.blur(); this.setPanelTf(i, b.dataset.tf as TF); }));
+      bar.querySelectorAll<HTMLButtonElement>("button[data-tog]").forEach((b) => (b.onclick = () => {
+        b.blur();
+        if (b.dataset.tog === "fp") { this.panelFp[i] = !this.panelFp[i]; this.views[i]?.setFootprint(this.panelFp[i]); }
+        else { this.panelProfile[i] = !this.panelProfile[i]; if (this.views[i]) { this.views[i].profileOn = this.panelProfile[i]; this.views[i].ovDirty = true; } }
+        this.markTabs();
+      }));
+      bar.querySelector<HTMLButtonElement>(".pclose")!.onclick = (e) => { (e.target as HTMLElement).blur(); this.hidePanel(i); };
+      bar.querySelector<HTMLButtonElement>(".restore")!.onclick = (e) => { (e.target as HTMLElement).blur(); this.hidePanel(null); };
     });
     this.markTabs();
+    const sess = document.getElementById("sesstrades")!;
+    sess.addEventListener("click", (e) => { if ((e.target as HTMLElement).closest("#sessclose")) this.closeSessionTrades(); });
+    setInterval(() => this.dayShotClock(), 30_000);
     document.getElementById("hud")!.addEventListener("click", (e) => {
       if ((e.target as HTMLElement).closest("#daypnl")) { this.showPnl = !this.showPnl; if (this.snap) this.renderHud(this.snap); }
       if ((e.target as HTMLElement).closest("#sessbtn")) {
         const box = document.getElementById("sesstrades")!;
-        if (!box.classList.contains("hidden")) box.classList.add("hidden");
+        if (!box.classList.contains("hidden")) this.closeSessionTrades();
         else this.send("session_trades");
       }
-      if ((e.target as HTMLElement).closest("#sessclose")) document.getElementById("sesstrades")!.classList.add("hidden");
       if ((e.target as HTMLElement).closest("#jbtn")) window.open("journal.html", "journal");
     });
     const box = document.getElementById("tickerbox") as HTMLInputElement;
@@ -646,6 +894,16 @@ class App {
   send(cmd: string, extra: Record<string, unknown> = {}) {
     if (this.ws.readyState !== WebSocket.OPEN) return this.toast("engine not connected", "critical");
     this.ws.send(JSON.stringify({ cmd, symbol: this.symbol, id: ++this.msgId, ...extra }));
+  }
+
+  /** A command whose answer comes back to the caller instead of the usual result handling. */
+  request(cmd: string, extra: Record<string, unknown> = {}): Promise<any> {
+    return new Promise((res) => {
+      if (this.ws.readyState !== WebSocket.OPEN) return res({ ok: false, error: "engine not connected" });
+      const id = ++this.msgId;
+      this.pending.set(id, res);
+      this.ws.send(JSON.stringify({ cmd, symbol: this.symbol, id, ...extra }));
+    });
   }
 
   act(a: Action) {
@@ -684,7 +942,9 @@ class App {
     if (m.type === "init") {
       const switched = m.symbol !== this.symbol;
       this.symbol = m.symbol;
-      this.raw = { b5s: m.bars["5s"], b1m: m.bars["1m"], d1: m.bars["1d"] || [], vwap: m.bars.vwap };
+      this.raw = { b5s: m.bars["5s"], b1m: m.bars["1m"], d1: m.bars["1d"] || [], m5: m.bars["5m_hist"] || [], vwap: m.bars.vwap };
+      this.fp = new Map(Object.entries(m.bars.fp || {}).map(([t, rows]) => [Number(t), rows as FpRow[]]));
+      if (switched) this.closeSessionTrades();
       if (switched || !this.views.length) this.buildViews();
       else for (const v of this.views) this.loadView(v);
       this.render(m.snapshot);
@@ -692,11 +952,12 @@ class App {
       if (m.symbol !== this.symbol) return;
       mergeBar(this.raw.b5s, m.bar5s);
       mergeBar(this.raw.b1m, m.bar1m);
+      for (const [t, rows] of Object.entries(m.fp_recent || {})) this.fp.set(Number(t), rows as FpRow[]);
       for (const v of this.views) {
         if (v.tf === "5s") v.updateBar(m.bar5s);
         else if (v.tf === "1m") v.updateBar(m.bar1m);
         else if (m.bar1m) {
-          const start = v.tf === "15m" ? m.bar1m.time - (m.bar1m.time % 900) : etMidnight(m.bar1m.time);
+          const start = v.tf === "1d" ? etMidnight(m.bar1m.time) : m.bar1m.time - (m.bar1m.time % v.sec);
           const agg = aggregateBars(this.raw.b1m.filter((x) => x.time >= start), v.sec);
           v.updateBar(agg[agg.length - 1] ?? null);
         }
@@ -705,10 +966,12 @@ class App {
       if (t) for (const v of this.views) v.updateVwap(t, m.vwap);
       this.render(m.snapshot);
       this.renderAlerts(m.alerts);
-      this.renderMovers(m.movers || []);
+      this.renderMovers(m.movers || [], m.scanner);
       this.renderBook(m.book, m.tape || []);
       this.updateAvailable = !!m.update_available;
     } else if (m.type === "result") {
+      const waiter = this.pending.get(m.id);
+      if (waiter) { this.pending.delete(m.id); return waiter(m); }
       if (!m.ok) this.toast(`${m.cmd}: ${m.error}`, "warn");
       else if (m.info) this.toast(m.info, "info");
       else if (m.cmd === "enter") this.toast(`entry sent: ${m.shares} shares ${m.warnings?.join(", ") ?? ""}`, "info");
@@ -718,14 +981,18 @@ class App {
   }
 
   buildViews() {
-    for (const v of this.views) v.chart.remove();
+    for (const v of this.views) v.destroy();
     this.views = [];
-    ["chart1m", "chart5s"].forEach((id, i) => this.views.push(this.makeView(document.getElementById(id)!, this.panelTf[i])));
+    ["chart1m", "chart5s"].forEach((id, i) => this.views.push(this.makeView(document.getElementById(id)!, this.panelTf[i], i)));
   }
 
-  makeView(el: HTMLElement, tf: TF): ChartView {
+  makeView(el: HTMLElement, tf: TF, i: number): ChartView {
     el.innerHTML = "";
     const v = new ChartView(el, tf, this.symbol, (p) => this.onChartClick(p));
+    v.getFp = (t) => this.fp.get(t);
+    v.markers = this.sessMarkers;
+    v.profileOn = this.panelProfile[i];
+    if (this.panelFp[i]) v.setFootprint(true);
     v.draggable = () => this.draggableLines();
     v.describe = (bar) => this.describeCandle(bar);
     v.onTool = (msg) => { if (msg) this.toast(msg, "info"); };
@@ -746,19 +1013,30 @@ class App {
 
   loadView(v: ChartView) {
     const r = this.raw;
-    const bars = v.tf === "5s" ? r.b5s : v.tf === "1m" ? r.b1m : v.tf === "15m" ? aggregateBars(r.b1m, 900)
+    // 5 and 15-min: the days before today (5-min history) and then today's 1-min bars, so they span several days
+    const multi = (sec: number) => {
+      const today = aggregateBars(r.b1m, sec);
+      const first = today.length ? today[0].time : Infinity;
+      return aggregateBars(r.m5.filter((b) => b.time < first), sec).concat(today);
+    };
+    const bars = v.tf === "5s" ? r.b5s : v.tf === "1m" ? r.b1m : v.tf === "5m" || v.tf === "15m" ? multi(v.sec)
       : (() => { const today = aggregateBars(r.b1m, 86400); const first = today.length ? today[0].time : Infinity;
                  return r.d1.filter((b) => b.time < first).concat(today); })();
     v.setBars(bars);
     v.setVwap(r.vwap);
+    if ((v.tf === "5m" || v.tf === "15m") && bars.length) {
+      // as many days as fit with candles at least 3 px apart
+      const fit = Math.max(40, Math.floor((v.el.clientWidth - 70) / 3));
+      v.chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, bars.length - fit), to: bars.length + 4 } as any);
+    }
   }
 
   setPanelTf(i: number, tf: TF) {
     if (this.panelTf[i] === tf) return;
     this.panelTf[i] = tf;
     const old = this.views[i];
-    old.chart.remove();
-    this.views[i] = this.makeView(old.el, tf);
+    old.destroy();
+    this.views[i] = this.makeView(old.el, tf, i);
     this.markTabs();
     if (this.snap) this.render(this.snap);
   }
@@ -766,8 +1044,23 @@ class App {
   markTabs() {
     document.querySelectorAll<HTMLElement>(".tabs").forEach((bar) => {
       const i = Number(bar.dataset.p);
-      bar.querySelectorAll<HTMLButtonElement>("button").forEach((b) => b.classList.toggle("on", b.dataset.tf === this.panelTf[i]));
+      bar.querySelectorAll<HTMLButtonElement>("button[data-tf]").forEach((b) => b.classList.toggle("on", b.dataset.tf === this.panelTf[i]));
+      bar.querySelector('[data-tog="fp"]')?.classList.toggle("on", this.panelFp[i]);
+      bar.querySelector('[data-tog="profile"]')?.classList.toggle("on", this.panelProfile[i]);
+      bar.querySelector(".restore")?.classList.toggle("hidden", this.hiddenPanel === null);
+      bar.querySelector(".pclose")?.classList.toggle("hidden", this.hiddenPanel !== null);
     });
+  }
+
+  /** Close one chart so the other gets its width; null shows both again. */
+  hidePanel(i: number | null) {
+    this.hiddenPanel = i;
+    document.querySelectorAll<HTMLElement>(".tabs").forEach((bar) => {
+      bar.parentElement!.classList.toggle("hidden", Number(bar.dataset.p) === i);
+    });
+    document.getElementById("main")!.classList.toggle("one", i !== null);
+    this.markTabs();
+    for (const v of this.views) v.ovDirty = true;
   }
 
   myDrawings(): Drawing[] {
@@ -1111,14 +1404,23 @@ class App {
       ${halt ? `<div class="haltwarn">⚠ ${halt}</div>` : ""}</div>`;
   }
 
-  renderMovers(rows: any[]) {
+  renderMovers(rows: any[], sc?: any) {
     const el = document.getElementById("movers")!;
     const pct = (x: number | null) => (x == null ? "—" : `${(x * 100).toFixed(0)}%`);
-    el.innerHTML = `<table><tr><th>Ticker</th><th>Last</th><th>Up</th><th>Max</th><th>Halt band</th><th>Last signal</th></tr>${
+    const at = sc?.last_ok ? new Date(sc.last_ok * 1000).toLocaleTimeString("en-US", { timeZone: "America/New_York", hour12: false }) : null;
+    const head = `<div class="loghead">Scanner · movers up 15%+ · ${esc(sc?.source || "starting")}${at ? ` · scanned ${at} ET (${sc.candidates} found)` : " · no scan yet"}</div>` +
+      (sc?.error ? `<div class="scanerr" title="${esc(sc.error)}">scanner error: ${esc(sc.error)}</div>` : "");
+    if (!rows.length) {
+      const html = `${head}<div class="muted">No tickers up 15%+ yet. Click one here to chart it once they appear.</div>`;
+      if (el.dataset.html !== html) { el.dataset.html = html; el.innerHTML = html; }
+      return;
+    }
+    el.dataset.html = "";
+    el.innerHTML = head + `<table><tr><th>Ticker</th><th>Last</th><th>Up</th><th>Max</th><th>Halt band</th><th>Last signal</th></tr>${
       rows.slice(0, 6).map((r) => `<tr class="mrow ${r.mover ? "" : "muted"} ${r.symbol === this.symbol ? "sel" : ""}" data-sym="${r.symbol}"><td>${r.symbol}${r.traded ? " ●" : ""}${r.tight_band ? ' <span class="tight" title="Closed above $3 yesterday: tight 10% halt band">10%</span>' : ""}</td>
         <td>${r.last?.toFixed(2) ?? "—"}</td><td>${pct(r.pct)}</td><td>${pct(r.max_pct)}</td>
         <td>${r.band ? `${r.band[0].toFixed(2)}–${r.band[1].toFixed(2)} (${r.band[2]})` : "none now"}</td>
-        <td>${r.last_signal.replace(/_/g, " ")}</td></tr>`).join("")}</table>`;
+        <td>${esc(r.last_signal.replace(/_/g, " "))}</td></tr>`).join("")}</table>`;
     el.querySelectorAll<HTMLElement>(".mrow").forEach((tr) => (tr.onclick = () => this.focus(tr.dataset.sym!)));
   }
 
@@ -1132,11 +1434,65 @@ class App {
         .sort((a: any, b: any) => a.ts - b.ts)
         .map((x: any) => `<tr class="${x.kind}"><td><b>${x.label}</b></td><td>${t(x.ts)}</td><td>${x.action === "BUY" ? "buy" : "sell"} ${x.qty}</td><td>@ ${n(x.price)}</td><td class="muted">${x.kind === "out" ? x.origin : ""}</td></tr>`).join("");
       const net = tr.net == null ? `<span class="muted">open</span>` : `<b class="${Number(tr.net) >= 0 ? "up" : "down"}">${Number(tr.net) >= 0 ? "+" : "−"}$${Math.abs(Number(tr.net)).toFixed(2)}</b>`;
-      return `<tr class="hdr"><td colspan="5">Trade ${tr.n} · ${tr.side}${tr.setup && tr.setup !== tr.side ? ` · ${tr.setup}` : ""} · ${net}</td></tr>${lines}`;
+      return `<tr class="hdr"><td colspan="5"><b style="color:${tradeColor(tr.n)}">● Trade ${tr.n}</b> · ${tr.side}${tr.setup && tr.setup !== tr.side ? ` · ${esc(tr.setup)}` : ""} · ${net}</td></tr>${lines}`;
     }).join("");
-    box.innerHTML = `<div class="sthead">${m.symbol} trades ${m.day} <button id="sessclose" class="mini">✕</button></div>` +
-      (rows ? `<table>${rows}</table>` : `<div class="muted">No trades on ${m.symbol} this session</div>`);
+    box.innerHTML = `<div class="sthead">${esc(m.symbol)} trades ${m.day} <span class="muted">● entry ○ exit on the chart</span><button id="sessclose" class="mini" title="Close">✕</button></div>` +
+      (rows ? `<table>${rows}</table>` : `<div class="muted">No trades on ${esc(m.symbol)} this session</div>`);
     box.classList.remove("hidden");
+    this.setSessMarkers(tradeMarkers(m.trades || []));
+    if (!this.sessTimer) this.sessTimer = window.setInterval(() => this.send("session_trades"), 4000);
+  }
+
+  setSessMarkers(list: Marker[]) {
+    this.sessMarkers = list;
+    for (const v of this.views) { v.markers = list; v.ovDirty = true; }
+  }
+
+  closeSessionTrades() {
+    document.getElementById("sesstrades")!.classList.add("hidden");
+    if (this.sessTimer) { clearInterval(this.sessTimer); this.sessTimer = 0; }
+    this.setSessMarkers([]);
+  }
+
+  // ---------------------------------------------------------------- the day's trade pictures for the journal
+  /** Draw a ticker's day off screen with every trade circled; save the whole day (0) and one zoomed on each trade. */
+  async captureDay(sym: string) {
+    const r = await this.request("chart_data", { symbol: sym });
+    if (!r.ok || !r.bars?.length || !r.trades?.length) return;
+    const host = document.getElementById("offscreen")!;
+    const el = document.createElement("div");
+    el.style.cssText = "width:1400px;height:720px;position:relative;background:#101418";
+    host.appendChild(el);
+    const v = new ChartView(el, "1m", sym, () => {});
+    try {
+      v.setBars(r.bars);
+      v.markers = tradeMarkers(r.trades);
+      const tick = () => new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res)));
+      v.chart.timeScale().fitContent();
+      await tick(); v.drawOverlays();
+      this.send("day_shot", { symbol: sym, day: r.day, n: 0, png: v.composeShot(1400) });
+      for (const tr of r.trades) {
+        const times = [...tr.entries, ...tr.exits].map((x: any) => x.ts);
+        const a = ct(Math.min(...times) - 20 * 60), b = ct(Math.max(...times) + 20 * 60);
+        v.chart.timeScale().setVisibleRange({ from: a, to: b } as any);
+        await tick(); v.drawOverlays();
+        this.send("day_shot", { symbol: sym, day: r.day, n: tr.n, png: v.composeShot(1400) });
+      }
+    } catch { /* not enough bars to draw */ }
+    v.destroy();
+    el.remove();
+  }
+
+  /** Every traded ticker's pictures at 16:05 and 20:05 ET (the end of regular hours and of after hours). */
+  async dayShotClock() {
+    const p = Object.fromEntries(etFmt.formatToParts(new Date()).map((x) => [x.type, x.value]));
+    const hm = Number(p.hour) * 60 + Number(p.minute);
+    const slot = hm >= 20 * 60 + 5 ? "ah" : hm >= 16 * 60 + 5 ? "reg" : null;
+    const key = `${p.year}-${p.month}-${p.day}:${slot}`;
+    if (!slot || this.shotSlots.has(key)) return;
+    this.shotSlots.add(key);
+    const r = await this.request("traded_today");
+    for (const s of r.symbols || []) await this.captureDay(s);
   }
 
   /** A small picture of the 1-min chart for each closed trade (journal "Photo" column). */
@@ -1146,13 +1502,10 @@ class App {
       this.thumbed.add(t.trade_id);
       if (Date.now() / 1000 - t.ts > 120 || t.thumb) continue;          // only trades that just closed
       try {
-        const shot = this.views[0].chart.takeScreenshot();
-        const c = document.createElement("canvas");
-        const w = 480, h = Math.round(shot.height * (480 / shot.width));
-        c.width = w; c.height = h;
-        c.getContext("2d")!.drawImage(shot, 0, 0, w, h);
-        this.send("thumb", { trade_id: t.trade_id, png: c.toDataURL("image/png") });
+        const v = this.views.find((x) => x.tf === "1m") ?? this.views[0];
+        this.send("thumb", { trade_id: t.trade_id, png: v.composeShot(480) });
       } catch { /* no chart yet */ }
+      setTimeout(() => this.captureDay(t.symbol), 3000);              // the day's pictures, updated after each trade
     }
   }
 
@@ -1162,14 +1515,19 @@ class App {
     const n = (x: any) => (x == null ? "—" : Number(x).toFixed(2));
     el.innerHTML = trades.length ? trades.slice().reverse().map((t) => {
       const net = Number(t.net ?? t.realized);
-      return `<div class="trade"><b>${t.symbol}</b> ${t.side} ${t.shares} · in ${n(t.avg)} → out ${n(t.exit_avg)} · <span class="${net >= 0 ? "up" : "down"}">${net >= 0 ? "+" : ""}${net.toFixed(2)}</span> <span class="muted">(costs ${n(t.costs)}${t.slip_total != null ? ` · slip ${Number(t.slip_total) >= 0 ? "−" : "+"}$${Math.abs(Number(t.slip_total)).toFixed(2)}` : ""})</span></div>`;
+      // slippage: fills vs the price when each order was sent, in cents per share and $ for the whole trade
+      const sl = t.slip_total == null ? null : Number(t.slip_total), sh = Number(t.shares) || 0;
+      const slip = sl == null ? "" : Math.abs(sl) < 0.005 ? " · slip 0" :
+        ` · slip ${sl > 0 ? "−" : "+"}${sh ? `${(Math.abs(sl) / sh * 100).toFixed(1)}¢/sh ` : ""}($${Math.abs(sl).toFixed(2)})`;
+      return `<div class="trade" title="slip = fills vs the price when each order was sent (stops: vs the stop price). It is not the trade's loss."><b>${t.symbol}</b> ${t.side} ${t.shares} · in ${n(t.avg)} → out ${n(t.exit_avg)} · <span class="${net >= 0 ? "up" : "down"}">${net >= 0 ? "+" : ""}${net.toFixed(2)}</span> <span class="muted">(costs ${n(t.costs)}${slip})</span></div>`;
     }).join("") : `<div class="muted">No closed trades yet</div>`;
   }
 
   renderAlerts(alerts: any[]) {
     const el = document.getElementById("alerts")!;
-    el.innerHTML = alerts.slice().reverse().map((a) =>
-      `<div class="alert ${a.level}">${new Date(a.ts * 1000).toLocaleTimeString("en-US", { timeZone: "America/New_York", hour12: false })} ${a.symbol ?? ""} ${a.text}</div>`).join("");
+    const html = alerts.slice().reverse().map((a) =>
+      `<div class="alert ${esc(a.level)}">${new Date(a.ts * 1000).toLocaleTimeString("en-US", { timeZone: "America/New_York", hour12: false })} ${esc(a.symbol ?? "")} ${esc(a.text)}</div>`).join("");
+    if (el.dataset.html !== html) { el.dataset.html = html; el.innerHTML = html; }
   }
 
   banner(text: string, level: string) {
@@ -1207,7 +1565,7 @@ const KEYS: Record<string, KeyDef> = {
   "1": { kind: "stop", acts: [["Stop 1R", "1", { kind: "stop", which: "1R" }], ["Tgt 1R", "Ctrl+1", { kind: "target", r: 1 }]] },
   "2": { kind: "stop", acts: [["Stop 2R", "2", { kind: "stop", which: "2R" }], ["Tgt 2R", "Ctrl+2", { kind: "target", r: 2 }]] },
   "3": { kind: "stop", acts: [["Stop 3R", "3", { kind: "stop", which: "3R" }], ["Tgt 3R", "Ctrl+3", { kind: "target", r: 3 }]] },
-  "5": { kind: "stop", acts: [["Tgt 5R", "Ctrl+5", { kind: "target", r: 5 as any }]] },
+  "5": { kind: "stop", acts: [["Tgt 5R", "Shift+5", { kind: "target", r: 5 as any }]] },
   Q: { kind: "level", acts: [["Risk HOD", "Q", lvl("Q")]] },
   W: { kind: "level", acts: [["Risk PMH", "W", lvl("W")]] },
   E: { kind: "level", acts: [["Risk 1m H", "E", lvl("E")], ["Risk now H", "Shift+E", lvl("EN")]] },
@@ -1217,9 +1575,9 @@ const KEYS: Record<string, KeyDef> = {
   S: { kind: "entry", acts: [["Short", "A+S", { kind: "enter", side: "short", big: false }], ["Big short", "Shift+S", { kind: "enter", side: "short", big: true }]] },
   D: { kind: "none", acts: [] },
   F: { kind: "entry", acts: [["Long", "A+F", { kind: "enter", side: "long", big: false }], ["Big long", "Shift+F", { kind: "enter", side: "long", big: true }], ["Flip", "Ctrl+F", { kind: "flip" }]] },
-  G: { kind: "stop", acts: [["Slide stop", "G", { kind: "stop", which: "slide" }], ["Guard OK", "Ctrl+G", { kind: "guard_ack" }]] },
+  G: { kind: "stop", acts: [["Slide stop", "G", { kind: "stop", which: "slide" }], ["Guard OK", "Shift+G", { kind: "guard_ack" }]] },
   Z: { kind: "level", acts: [["Risk LOD", "Z", lvl("Z")]] },
-  X: { kind: "level", acts: [["Risk PML", "X", lvl("X")], ["PANIC", "Ctrl+X", { kind: "panic", all: false }], ["PANIC all", "Ctrl+Shift+X", { kind: "panic", all: true }]] },
+  X: { kind: "level", acts: [["Risk PML", "X", lvl("X")], ["PANIC", "Shift+X", { kind: "panic", all: false }], ["PANIC all", "Ctrl+Shift+X", { kind: "panic", all: true }]] },
   C: { kind: "level", acts: [["Risk 1m L", "C", lvl("C")], ["Risk now L", "Shift+C", lvl("CN")]] },
   V: { kind: "stop", acts: [["Tgt size", "V", { kind: "target_size" }], ["No 5R exit", "Shift+V", { kind: "auto_exit" }]] },
   B: { kind: "stop", acts: [["Stop BE", "B", { kind: "stop", which: "BE" }]] },
@@ -1246,6 +1604,19 @@ function keyboardMap(): string {
     return `<div class="key ${d.kind}"><b>${k}</b>${btns}${note}</div>`;
   }).join("")}</div>`).join("");
   return `<div class="kbhead"><b>Hotkeys</b> <span class="muted">click or press · ⇧ Shift · ^ Ctrl · A+ hold A · F12 hides · right-click chart: draw</span></div>${rows}`;
+}
+
+const esc = (t: any) => String(t ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
+
+/** Circles for the session trades: entries filled, exits rings, one colour per trade. */
+function tradeMarkers(trades: any[]): Marker[] {
+  const out: Marker[] = [];
+  for (const tr of trades) {
+    const color = tradeColor(tr.n);
+    for (const e of tr.entries) out.push({ t: e.ts, price: Number(e.price), label: e.label, color, entry: true });
+    for (const x of tr.exits) out.push({ t: x.ts, price: Number(x.price), label: x.label, color, entry: false });
+  }
+  return out;
 }
 
 function mergeBar(arr: Bar[], b: Bar | null) {

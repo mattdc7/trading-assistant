@@ -32,15 +32,39 @@
   .sheet tr.tot td { font-weight: 700; background: #161b22; }
   .sheet tr.dim td { color: #8b949e; }
   .tk img { height: 36px; border: 1px solid #30363d; }
+  .hidden { display: none !important; }
+  .grid td.gday { background: rgba(38,166,154,.10); } .grid td.rday { background: rgba(239,83,80,.10); }
+  .grid td.day b { font-size: 14px; }
+  .nsym { color: #8b949e; border-bottom: 1px dotted #8b949e; cursor: help; }
+  #tip { position: fixed; z-index: 10; background: #161b22; border: 1px solid #30363d; border-radius: 4px; padding: 4px 8px; color: #e6edf3; pointer-events: none; }
+  #modal { position: fixed; inset: 0; background: rgba(0,0,0,.75); z-index: 20; display: flex; align-items: center; justify-content: center; }
+  #modal .mbox { background: #11161c; padding: 10px; border-radius: 6px; max-width: 96vw; max-height: 94vh; display: flex; flex-direction: column; gap: 6px; }
+  #modal img { max-width: 94vw; max-height: 84vh; }
+  #modaltitle { font-weight: 700; color: #e6edf3; }
+  a.shot { color: #58a6ff; margin-right: 4px; }
+  .sheet tr.grp th { background: #1b2229; color: #8b949e; font-weight: 500; text-align: center; }
+  .sheet td.left { text-align: left; }
+  input.note.setup { width: 70px; }
+  .gstats { display: flex; gap: 24px; margin: 4px 0 10px; font-size: 14px; }
+  svg.growth text { fill: #8b949e; font-size: 11px; } svg.growth .gl { stroke: #1f262d; } svg.growth .dl { stroke: #30363d; stroke-dasharray: 2 3; }
+  svg.growth .eq { fill: none; stroke: #58a6ff; stroke-width: 2; } svg.growth .start { stroke: #7d8590; stroke-dasharray: 4 4; }
+  svg.growth circle.w { fill: #26a69a; } svg.growth circle.l { fill: #ef5350; }
+  .sheet.small { margin-top: 12px; }
+  .sheet.tk tr:nth-child(2) th { top: 25px; }
 </style>
 </head>
 <body>
   <header>
     <button id="prev">◀</button><h1 id="title">Journal</h1><button id="next">▶</button>
-    <nav><button data-tab="calendar">Calendar</button> <button data-tab="day">Day</button> <button data-tab="tickers">Tickers</button></nav>
+    <nav><button data-tab="calendar">Calendar</button> <button data-tab="day">Day</button> <button data-tab="tickers">Tickers</button> <button data-tab="growth">Account growth</button></nav>
     <button id="refresh">Refresh</button><span id="status"></span>
   </header>
   <main id="body"></main>
+  <div id="tip" class="hidden"></div>
+  <div id="modal" class="hidden"><div class="mbox"><div id="modaltitle"></div><img id="modalimg" alt=""><div class="muted">click anywhere or Esc to close</div></div></div>
+  <datalist id="setups"><option value="FGD">first green day</option><option value="SGD">second green day</option>
+    <option value="OEGD">overextended gap down (bounce)</option><option value="OEGU">overextended gap up (short)</option>
+    <option value="GnC">gap and crap (fade)</option><option value="FRD">first red day (short)</option></datalist>
   <script src="dist/journal.js"></script>
 </body>
 </html>

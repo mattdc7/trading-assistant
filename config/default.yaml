@@ -175,6 +175,13 @@ fees:                             # regulatory fees on sales, for the journal's 
   finra_taf_per_share: 0.000195   # FINRA TAF 2026, covered equity sales
   finra_taf_max: 9.79             # per trade
 
+setups:                           # day-type tags in the journal (trader request 2026-12-21); see engine/daytype.py
+  oegu_gap_pct: 0.30              # OEGU: opens 30%+ over yesterday's close after a green day...
+  oegu_gap_alone_pct: 0.75        # ...or 75%+ on its own
+  oegd_gap_pct: 0.20              # OEGD: opens 20%+ under yesterday's close
+  gnc_gap_pct: 0.15               # GnC: gaps up 15%+...
+  gnc_fade_pct: 0.05              # ...and trades 5%+ under the open
+
 demo:
   halt_pause_s: 300               # the demo pauses like the exchange: 5 minutes
   commission_per_share: 0.005     # IBKR Pro Fixed: $0.005/share, min $1.00, max 1% of trade value

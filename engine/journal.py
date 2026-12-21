@@ -143,7 +143,8 @@ def day_rows(store, clock, day: str, account: str = "", live=None, cfg=None) -> 
         trades_n = len({r["trade_id"] for r in f})
         g = lambda x: None if x is None else float(round(D(x), 4))
         out.append({
-            "account": account, "side": side, "symbol": s, "trades": trades_n,
+            "date": day, "account": account, "side": side, "symbol": s, "trades": trades_n,
+            "setup": setup_for(store, day, s, lg, side), "shots": shots(day).get(s, {}),
             "bought": bq, "b_avg": g(bavg), "sold": sq, "s_avg": g(savg), "net_shares": bq - sq,
             "current": g(price), "day_pnl": g(realized - comm_total), "overnight_pos": (ot or {}).get("held", 0),
             "overnight_avg": g((ot or {}).get("avg")), "prev_close": g((lv or {}).get("prev_close") or lg.get("prev_close")),
@@ -190,7 +191,8 @@ def month(store, clock, year: int, mon: int) -> dict:
             iso = d.isoformat()
             a = days.get(iso)
             row.append({"date": iso, "in_month": d.month == mon, "net": None if a is None else round(a["net"], 2),
-                        "symbols": 0 if a is None else len(a["symbols"])})
+                        "symbols": 0 if a is None else len(a["symbols"]),
+                        "tickers": [] if a is None else sorted(a["symbols"])})
         if any(c["in_month"] for c in row):
             weeks.append({"days": row, "net": round(sum(c["net"] or 0 for c in row if c["in_month"]), 2),
                           "symbols": sum(c["symbols"] for c in row if c["in_month"])})
@@ -238,7 +240,9 @@ def ticker_log_rows(store, day: str) -> dict[str, dict]:
 
 
 def ticker_log(store, clock, day: str, broker_name: str = "IBKR") -> list[dict]:
-    """One row per scanned or traded ticker for the day, with the trade columns filled where it was traded."""
+    """One row per scanned or traded ticker for the day, in the order the day happens:
+    who/when -> setup -> price story (prev close, PM high, open, HOD, fade, close, AH) -> volume and float ->
+    borrow -> trade costs and P&L."""
     logs = ticker_log_rows(store, day)
     dr = {r["symbol"]: r for r in day_rows(store, clock, day)}
     tr = {}
@@ -250,27 +254,96 @@ def ticker_log(store, clock, day: str, broker_name: str = "IBKR") -> list[dict]:
     for s in sorted(set(logs) | set(dr)):
         lg, d = logs.get(s, {}), dr.get(s, {})
         first = lg.get("first_seen")
-        t0 = clock.to_et(first) if first else None
+        t_seen = clock.to_et(first).strftime("%H:%M:%S") if first else None
         ts_first_trade = min((j.get("opened_ts") or j["ts"] for j in tr.get(s, [])), default=None)
-        if ts_first_trade:
-            t0 = clock.to_et(ts_first_trade)
         shares = (d.get("bought") or 0) + (d.get("sold") or 0)
         comm = d.get("comm")
         n = nt.get(f"{day}:{s}", {})
-        setups = sorted({j.get("setup") for j in tr.get(s, []) if j.get("setup")})
+        setups = sorted({j.get("setup") for j in tr.get(s, []) if j.get("setup") not in (None, "", "long", "short")})
+        hod_t = lg.get("hod_time")
+        avg_vol = lg.get("avg_vol")
+        day_vol = (lg.get("vol_pm") or 0) + (lg.get("vol_reg") or 0)
+        side = d.get("side")
         out.append({
-            "symbol": s, "date": day, "time": t0.strftime("%H:%M:%S") if t0 else None,
-            "vol_pm": lg.get("vol_pm"), "vol_ah": lg.get("vol_ah"), "vol_reg": lg.get("vol_reg"), "avg_vol": lg.get("avg_vol"),
-            "float": lg.get("float_proxy"), "shares_out": lg.get("shares_out"), "broker": broker_name,
-            "x": n.get("x"), "ls": d.get("side", "")[:1].upper() if d else "",
-            "strategy": n.get("strategy") or ", ".join(setups), "high": lg.get("high"), "low": lg.get("low"),
+            # who and when
+            "date": day, "symbol": s, "traded": bool(d), "time_seen": t_seen,
+            "time_entry": clock.to_et(ts_first_trade).strftime("%H:%M:%S") if ts_first_trade else None,
+            "ls": (side or "")[:1].upper(), "broker": broker_name,
+            # setup
+            "setup": setup_for(store, day, s, lg, side), "setup_auto": ", ".join(lg.get("setup_tags") or []),
+            "setup_final": lg.get("setup_final"), "green_streak": lg.get("green_streak"),
+            "strategy": n.get("strategy") or ", ".join(setups),
+            # price story, in time order
+            "prev_close": lg.get("prev_close"),
+            "pm_high": lg.get("pm_high"), "pct_pm_high": lg.get("pct_pm_high"),
+            "open": lg.get("open"), "pct_open": lg.get("pct_open"),
+            "hod": lg.get("hod"), "hod_time": clock.to_et(hod_t).strftime("%H:%M") if hod_t else None,
+            "pct_hod": lg.get("pct_hod"), "pct_open_to_hod": lg.get("pct_open_to_hod"),
+            "low_after_hod": lg.get("low_after_hod"), "pct_low_from_hod": lg.get("pct_low_from_hod"),
+            "lod": lg.get("lod"), "close": lg.get("reg_close", lg.get("close")), "pct_close": lg.get("pct_close"),
+            "pct_close_from_high": lg.get("pct_close_from_high"),
+            "ah_high": lg.get("ah_high"), "pct_ah_high": lg.get("pct_ah_high"),
+            "high": lg.get("high"), "low": lg.get("low"), "pct_up_max": lg.get("max_pct"),
+            # volume and float
+            "vol_pm": lg.get("vol_pm"), "vol_reg": lg.get("vol_reg"), "vol_ah": lg.get("vol_ah"), "avg_vol": avg_vol,
+            "rel_vol": round(day_vol / avg_vol, 2) if avg_vol else None,
+            "float": lg.get("float_proxy"), "shares_out": lg.get("shares_out"),
+            # borrow
+            "htb": lg.get("htb"), "shortable_shares": lg.get("shortable_shares"), "fee_rate": lg.get("fee_rate"),
+            # trade costs and result
+            "shares_traded": shares or None,
             "comm_per_share": round(comm / shares, 5) if comm is not None and shares else None, "comm": comm,
             "qty_loc": 0, "locate_per_share": None, "locates": 0.0,
             "ecn_b": 0.0, "ecn_s": 0.0, "ecn_t": 0.0, "fees": d.get("fees_total"),
-            "gross": d.get("gross"), "net": d.get("net"), "photo": [j.get("thumb") for j in tr.get(s, []) if j.get("thumb")],
-            "pct_up_max": lg.get("max_pct"), "prev_close": lg.get("prev_close"), "fee_rate": lg.get("fee_rate"),
-            "traded": bool(d)})
+            "gross": d.get("gross"), "net": d.get("net"),
+            "photo": [j.get("thumb") for j in tr.get(s, []) if j.get("thumb")]})
     return out
+
+
+def setup_for(store, day: str, symbol: str, lg: dict, side: str | None) -> str:
+    """The trader's own setup if typed in, else the automatic day-type tags that fit the trade's direction."""
+    from .daytype import for_side
+    n = notes(store, "ticker").get(f"{day}:{symbol}", {})
+    if n.get("setup"):
+        return n["setup"]
+    return ", ".join(for_side(lg.get("setup_tags") or [], side))
+
+
+def shots(day: str, root: str = "data") -> dict[str, dict[str, str]]:
+    """Saved chart pictures for the day: {symbol: {"0": whole day, "1": trade 1, ...}}."""
+    from pathlib import Path
+    out: dict[str, dict[str, str]] = {}
+    folder = Path(root) / "shots" / day
+    if not folder.is_dir():
+        return out
+    for f in sorted(folder.glob("*.png")):
+        sym, _, n = f.stem.rpartition("_")
+        if sym:
+            out.setdefault(sym, {})[n] = f.as_posix()
+    return out
+
+
+def growth(store, clock, start: float) -> dict:
+    """Account growth: the virtual balance after every closed trade, and at each day's end."""
+    bal = float(start)
+    trades, days = [], {}
+    for j in store.journal_rows():
+        if not j.get("trade_id") or j.get("net") is None:
+            continue
+        bal += float(j["net"])
+        d = _day(clock, j["ts"])
+        trades.append({"ts": j["ts"], "day": d, "symbol": j["symbol"], "net": round(float(j["net"]), 2),
+                       "balance": round(bal, 2)})
+        a = days.setdefault(d, {"day": d, "net": 0.0, "trades": 0})
+        a["net"] = round(a["net"] + float(j["net"]), 2)
+        a["trades"] += 1
+        a["balance"] = round(bal, 2)
+    peak, dd = float(start), 0.0
+    for t in trades:
+        peak = max(peak, t["balance"])
+        dd = min(dd, t["balance"] - peak)
+    return {"start": float(start), "balance": round(bal, 2), "trades": trades, "days": list(days.values()),
+            "max_drawdown": round(dd, 2), "return_pct": round((bal / float(start) - 1) * 100, 2) if start else None}
 
 
 def live_ticker_snapshot(engine, sym: str, intel=None, tracker=None) -> dict:
@@ -290,7 +363,23 @@ def live_ticker_snapshot(engine, sym: str, intel=None, tracker=None) -> dict:
     b = intel.borrow.last.get(sym) if intel is not None and intel.borrow is not None else None
     w = tracker.watched.get(sym) if tracker is not None else None
     lvl = (b or {}).get("shortable_level")
-    return {"first_seen": (w.first_seen if w else engine.now()), "prev_close": None if m.prev_close is None else float(m.prev_close),
+    from .daytype import classify, day_stats
+    bars = [x for x in m.bars_1m.bars if m.day is None or engine.clock.to_et(x.t).date() == m.day]
+    if m.bars_1m.current is not None:
+        bars.append(m.bars_1m.current)
+    st = day_stats(bars, engine.clock, m.prev_close)
+    now_et = engine.clock.to_et(engine.now())
+    final = now_et.hour >= 16
+    px = st["close"] if final and st["close"] is not None else (None if m.last is None else float(m.last))
+    dtp = classify(m.daily, m.prev_close, st["open"], px, engine.cfg, final=final)
+    story = {k: st[k] for k in ("pm_high", "open", "hod", "hod_time", "low_after_hod", "lod", "ah_high", "ah_low",
+                                "pct_pm_high", "pct_open", "pct_hod", "pct_open_to_hod", "pct_low_from_hod",
+                                "pct_close", "pct_close_from_high", "pct_ah_high")}
+    story["reg_close"] = st["close"]
+    story.update(setup_tags=dtp["tags"], setup_final=dtp["final"], green_streak=dtp["green_streak"])
+    if any(st[k] for k in ("vol_pm", "vol_reg", "vol_ah")):
+        vols = {"pm": st["vol_pm"], "reg": st["vol_reg"], "ah": st["vol_ah"]}
+    return {**story,"first_seen": (w.first_seen if w else engine.now()), "prev_close": None if m.prev_close is None else float(m.prev_close),
             "high": float(max(highs)) if highs else None, "low": float(min(lows)) if lows else None,
             "close": None if m.last is None else float(m.last), "vol_pm": vols["pm"], "vol_reg": vols["reg"],
             "vol_ah": vols["ah"], "avg_vol": avg_vol,

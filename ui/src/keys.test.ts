@@ -65,3 +65,12 @@ test("Ctrl+F flip, Ctrl+5 target 5R, Ctrl+G guard ack", () => {
   assert.deepEqual(k.keyDown(ev("Digit5")), { kind: "target", r: 5 });
   assert.deepEqual(k.keyDown(ev("KeyG")), { kind: "guard_ack" });
 });
+
+test("Shift+X panics one ticker, Shift+5 target 5R, Shift+G guard ack; G alone still slides", () => {
+  const r = new KeyRouter(0);
+  assert.deepEqual(r.keyDown(k("KeyX", { shiftKey: true })), { kind: "panic", all: false });
+  assert.deepEqual(r.keyDown(k("Digit5", { shiftKey: true })), { kind: "target", r: 5 });
+  assert.deepEqual(r.keyDown(k("KeyG", { shiftKey: true })), { kind: "guard_ack" });
+  assert.deepEqual(r.keyDown(k("KeyG")), { kind: "stop", which: "slide" });
+  assert.deepEqual(r.keyDown(k("KeyX", { ctrlKey: true, shiftKey: true })), { kind: "panic", all: true });
+});

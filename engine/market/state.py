@@ -94,6 +94,7 @@ class TickerState:
         self.session: Session | None = None
         self.tape: deque = deque(maxlen=80)          # time & sales: (ts, price, size, side) newest last
         self.daily: list[dict] = []                  # daily bars before today (history from the broker)
+        self.multiday: list[dict] = []               # 5-min bars of the days before today (5/15-min charts)
         self.cfg = cfg
         self.flow = OrderFlow()                      # order-flow values (SPEC §9)
         self.micro = MicroSignals(cfg)               # failed HOD test, weakness (SPEC §2)

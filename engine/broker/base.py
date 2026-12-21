@@ -123,6 +123,10 @@ class BrokerAdapter(ABC):
         """Today's 1-minute bars, extended hours included: [(start_ts, o, h, l, c, volume)]."""
         return []
 
+    async def multiday_history(self, symbol: str, days: int = 5) -> list[dict]:
+        """5-min bars of the last `days` days before today, extended hours included: [{time, open, ...}]."""
+        return []
+
     async def daily_history(self, symbol: str) -> list[dict]:
         """Daily bars before today: [{time, open, high, low, close, volume}] (time = ET midnight, epoch s)."""
         return []
