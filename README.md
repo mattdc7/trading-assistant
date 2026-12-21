@@ -253,3 +253,12 @@ The demo's past-mover history is synthetic and marked "DEMO history" in the HUD.
 - **Footprint**: turning it on zooms in so the numbers are readable.
 - **Patterns** (`engine/patterns.py`): 38 candle and chart patterns (candles; flags; double and triple tops/bottoms; ascending, descending and symmetrical triangles/pennants; rising and falling wedges; channels; head & shoulders and inverse; ABC pullback/bounce with the B level broken; range, structure and VWAP breaks) on 1, 5 and 15-min bars, with odds kept per timeframe and counted by ticker-day plus order-flow confirmation (bar delta, delta divergence), tagged on the candles and listed in the HUD. Odds are never assumed: every signal is recorded with what happened next (+1 ATR before -1 ATR within 30 bars, and the move after 15 bars net of the spread), compared with ordinary bars, with a 95% range, a correction for the number of patterns tried, and a held-out check. Below 30 records it says "not enough data". Journal → **Pattern odds** lists them all. Demo results stay in memory and never count.
 - **Account growth**: running sheet (Date, daily percent +/-, Principle, Daily amount).
+
+## Ladder, layout, volume and $ volume (trader request 2026-12-21, third list)
+
+- **Trend lines** show % up or down from their earlier end to their later end, updating while dragged.
+- **⇅ Stack** (left chart's toolbar) puts the charts one above the other; **⇆ Side by side** switches back. Remembered.
+- **Level 2 ladder** (default; "Venue list" switches to the old view): every cent from the deepest bid to the deepest ask, sizes summed across venues, orders 5× the book's median size highlighted, today's volume at each price. IBKR is asked for 50 rows a side (`data.depth_rows`); it sends what the subscription allows. Hidden/iceberg orders never show.
+- **Volume bars**: scale on the right axis; hovering a candle shows volume, bought/sold and $ volume.
+- **$ volume boxes**: just above the volume bars when a candle's $ volume is 3× the 20 candles before it on that chart, with buy % or sell % where trade-by-trade data exists. **Large prints** in time & sales (10× the ticker's median print and $10k+) are highlighted with their $ value.
+- The $2k virtual account carries over from day to day; only the daily loss counters reset.

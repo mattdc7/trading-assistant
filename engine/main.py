@@ -238,8 +238,13 @@ def book_payload(engine, s: str) -> dict:
     book = None
     if dp is not None:
         bids, asks = dp
-        book = {"bids": [[float(p), z, v] for p, z, v in bids[:10]], "asks": [[float(p), z, v] for p, z, v in asks[:10]]}
-    return {"book": book, "tape": list(m.tape)[-40:]}
+        book = {"bids": [[float(p), z, v] for p, z, v in bids[:60]], "asks": [[float(p), z, v] for p, z, v in asks[:60]]}
+    # today's volume traded at each price near the last price, for the ladder's volume column
+    vap = []
+    if m.last is not None:
+        lo, hi = m.last * D("0.85"), m.last * D("1.15")
+        vap = [[float(p), v[0], v[1]] for p, v in m.flow.vap.items() if lo <= p <= hi]
+    return {"book": book, "tape": list(m.tape)[-40:], "vap": vap}
 
 
 def handle_command(engine: Engine, msg: dict) -> dict:

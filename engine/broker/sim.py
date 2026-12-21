@@ -208,8 +208,10 @@ class SimBroker(BrokerAdapter):
         import random as _r
         rnd = _r.Random(hash((symbol, str(q.bid), str(q.ask), int(self.now) // 2)))
         venues = ["NSDQ", "ARCA", "EDGX", "BATS", "MEMX", "IEX", "NYSE", "BYX"]
-        bids = [(q.bid - D("0.01") * i, rnd.randint(1, 40) * 100, rnd.choice(venues)) for i in range(10)]
-        asks = [(q.ask + D("0.01") * i, rnd.randint(1, 40) * 100, rnd.choice(venues)) for i in range(10)]
+        # 40 levels a side; now and then a large resting order, like a real small-cap book
+        size = lambda: rnd.randint(1, 40) * 100 * (rnd.choice([8, 15, 25]) if rnd.random() < 0.06 else 1)
+        bids = [(q.bid - D("0.01") * i, size(), rnd.choice(venues)) for i in range(40)]
+        asks = [(q.ask + D("0.01") * i, size(), rnd.choice(venues)) for i in range(40)]
         return bids, asks
 
     def set_halted(self, symbol: str, halted: bool, reason: str = "") -> None:

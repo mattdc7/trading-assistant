@@ -208,7 +208,8 @@ class IBKRPaperAdapter(BrokerAdapter):
         for old in list(self._depth):
             self.unsubscribe_depth(old)
         try:
-            self._depth[symbol] = self.ib.reqMktDepth(self.contract(symbol), numRows=10, isSmartDepth=True)
+            rows = int(self.cfg.get("data", {}).get("depth_rows", 50)) if hasattr(self, "cfg") else 50
+            self._depth[symbol] = self.ib.reqMktDepth(self.contract(symbol), numRows=rows, isSmartDepth=True)
         except Exception:  # noqa: BLE001 - no subscription: the panel says so
             log.exception("market depth request failed")
 

@@ -91,6 +91,8 @@ class ChartView {
   markers: Marker[] = [];
   patterns: any[] = [];              // recent pattern signals for this ticker (engine/patterns.py)
   patOn = true;
+  spikeMult = 3;
+  dCache = new Map<number, number>();                     // $ volume box: this many times the 20-bar average
   getFp: (t: number) => FpRow[] | undefined = () => undefined;
   getFlow5: (t: number) => [number, number] | undefined = () => undefined;
   volAll!: ISeriesApi<"Histogram">;
@@ -265,7 +267,7 @@ class ChartView {
     this.chart.subscribeCrosshairMove((param) => {
       const bar = param.time !== undefined && param.point ? (param.seriesData.get(this.candles) as Bar | undefined) : undefined;
       if (!bar || bar.high === undefined) this.tip.classList.add("hidden");
-      else { this.tip.innerHTML = this.describe(bar); this.tip.classList.remove("hidden"); }
+      else { this.tip.innerHTML = this.describe(bar) + this.volText(bar.time as number); this.tip.classList.remove("hidden"); }
       if (this.tool === "measure" && this.anchor && param.point) {
         const price = this.candles.coordinateToPrice(param.point.y);
         const time = this.chart.timeScale().coordinateToTime(param.point.x);
@@ -459,6 +461,7 @@ class ChartView {
       }
     }
     o.restore();
+    this.drawVolumeExtras(o, pw, ph, i0, i1, xOf, sp);
     if (this.patOn) this.drawPatterns(o, pw);
     this.drawMarkers(o, pw);
   }
@@ -485,6 +488,74 @@ class ChartView {
       o.font = `${edge ? "bold " : ""}10px system-ui, sans-serif`;
       o.fillText(`${p.dir > 0 ? "▲" : "▼"}${p.short}${p.flow > 0 ? "+" : p.flow < 0 ? "−" : ""}`, x, y);
     }
+  }
+
+  /** Dollar volume of bar i: price × shares at each price where tick data exists, else typical price × volume. */
+  dollars(i: number): number {
+    const last = i >= this.data.length - 2;                 // the forming bar (and the one before) still change
+    const hit = last ? undefined : this.dCache.get(i);
+    if (hit !== undefined) return hit;
+    const fp = this.fpFor(i);
+    const b = this.data[i];
+    const v = fp ? fp.reduce((a, r) => a + r[0] * (r[1] + r[2] + r[3]), 0) : ((b.high + b.low + b.close) / 3) * (b.volume ?? 0);
+    if (!last) this.dCache.set(i, v);
+    return v;
+  }
+
+  /** $ volume against the 20 bars before it (this chart's timeframe). */
+  dollarRatio(i: number): number | null {
+    if (i < 5) return null;
+    let sum = 0, n = 0;
+    for (let k = Math.max(0, i - 20); k < i; k++) { sum += this.dollars(k); n++; }
+    const avg = sum / n;
+    return avg > 0 ? this.dollars(i) / avg : null;
+  }
+
+  /** Volume scale on the right axis, and boxes over bars whose $ volume is well above normal. */
+  drawVolumeExtras(o: CanvasRenderingContext2D, pw: number, ph: number, i0: number, i1: number, xOf: (i: number) => number, sp: number) {
+    let max = 0;
+    for (let i = i0; i <= i1; i++) max = Math.max(max, this.data[i].volume ?? 0);
+    const volTop = ph * 0.84;
+    if (max > 0) {
+      o.font = "10px ui-monospace, Consolas, monospace"; o.textAlign = "left"; o.textBaseline = "middle";
+      for (const f of [1, 0.5]) {
+        const y = ph - (ph - volTop) * f;
+        o.fillStyle = "#7d8590"; o.fillRect(pw, y, 4, 1);
+        o.fillText(kfmt(max * f), pw + 6, y);
+      }
+    }
+    if (this.tf === "1d") return;
+    const mult = this.spikeMult;
+    const spikes: [number, number][] = [];
+    for (let i = i0; i <= i1; i++) {
+      const r = this.dollarRatio(i);
+      if (r !== null && r >= mult) spikes.push([i, r]);
+    }
+    // when candles are narrow, only the biggest few get a box
+    const keep = sp >= 40 ? spikes : spikes.sort((a, b) => b[1] - a[1]).slice(0, Math.max(3, Math.floor(pw / 160)));
+    o.font = "bold 10px ui-monospace, Consolas, monospace"; o.textAlign = "center"; o.textBaseline = "middle";
+    for (const [i, r] of keep) {
+      const b = this.data[i], v = b.volume ?? 0, split = this.split(i);
+      const yv = volTop + (ph - volTop) * (1 - v / Math.max(1, max));
+      const buyPct = split && split[0] + split[1] > 0 ? split[0] / (split[0] + split[1]) : null;
+      const side = buyPct == null ? "" : buyPct >= 0.6 ? ` buy ${Math.round(buyPct * 100)}%` : buyPct <= 0.4 ? ` sell ${Math.round((1 - buyPct) * 100)}%` : " mixed";
+      const txt = `$${kfmt(this.dollars(i))} ${r.toFixed(1)}×${side}`;
+      const w = o.measureText(txt).width + 8, x = Math.min(pw - w / 2, Math.max(w / 2, xOf(i))), y = yv - 12;
+      o.fillStyle = buyPct == null ? "rgba(139,148,158,0.9)" : buyPct >= 0.6 ? "rgba(15,61,46,0.95)" : buyPct <= 0.4 ? "rgba(74,31,31,0.95)" : "rgba(61,50,20,0.95)";
+      o.strokeStyle = buyPct == null ? "#c9d1d9" : buyPct >= 0.6 ? "#26a69a" : buyPct <= 0.4 ? "#ef5350" : "#e3b341";
+      o.lineWidth = 1;
+      o.fillRect(x - w / 2, y - 8, w, 16); o.strokeRect(x - w / 2 + 0.5, y - 7.5, w - 1, 15);
+      o.fillStyle = "#e6edf3"; o.fillText(txt, x, y + 0.5);
+    }
+  }
+
+  /** Hover line for the candle readout: volume, bought/sold and $ volume. */
+  volText(time: number): string {
+    const i = this.data.findIndex((b) => b.time === time);
+    if (i < 0) return "";
+    const b = this.data[i], sp = this.split(i), r = this.dollarRatio(i);
+    const bs = sp ? ` <span class="up">bought ${kfmt(sp[0])}</span> / <span class="down">sold ${kfmt(sp[1])}</span>` : "";
+    return `<div>Vol <b>${kfmt(b.volume ?? 0)}</b>${bs} · $${kfmt(this.dollars(i))}${r != null ? ` (${r.toFixed(1)}× avg)` : ""}</div>`;
   }
 
   hint(o: CanvasRenderingContext2D, msg: string) {
@@ -766,6 +837,11 @@ class ChartView {
       if (!e) continue;
       const s0 = e.a[0] <= e.b[0] ? e.a : e.b;
       out += `<line x1="${s0[0]}" y1="${s0[1]}" x2="${e.far[0]}" y2="${e.far[1]}" stroke="#e6edf3" stroke-width="2"/>`;
+      // % from the earlier end to the later one: up green, down red
+      const [pa, pb] = d.t1 <= d.t2 ? [d.p1, d.p2] : [d.p2, d.p1];
+      const pct = pa ? ((pb - pa) / pa) * 100 : 0;
+      const end = e.a[0] <= e.b[0] ? e.b : e.a;
+      out += `<text x="${end[0] + 6}" y="${end[1] + (pct >= 0 ? -6 : 14)}" fill="${pct >= 0 ? "#26a69a" : "#ef5350"}" font-size="12" font-family="ui-monospace, Consolas, monospace" font-weight="700" paint-order="stroke" stroke="#101418" stroke-width="3">${pct >= 0 ? "+" : ""}${pct.toFixed(1)}%</text>`;
       if (d.id === active) for (const q of [e.a, e.b]) out += `<circle cx="${q[0]}" cy="${q[1]}" r="4.5" fill="#101418" stroke="#58a6ff" stroke-width="2"/>`;
     }
     if (out !== this.svgHtml) { this.svgHtml = out; this.svg.innerHTML = out; }
@@ -790,6 +866,7 @@ class ChartView {
   // ---------------------------------------------------------------- data
   setBars(bars: Bar[]) {
     this.ep = bars.map((b) => b.time);
+    this.dCache.clear();
     this.data = bars.map((b) => ({ ...b, time: ct(b.time) }));
     this.ovDirty = true;
     this.candles.setData(this.data as any);
@@ -926,6 +1003,7 @@ class App {
         `<span class="sp"></span><button class="tog" data-tog="profile" title="Volume at each price for the candles on screen">Vol profile</button>` +
         `<button class="tog" data-tog="fp" title="Footprint: sold at the bid × bought at the ask at each price in each candle">Footprint</button>` +
         `<button class="tog" data-tog="pat" title="Pattern tags on the candles (▲ up / ▼ down, + flow agrees, − flow against; bold = measured edge)">Patterns</button>` +
+        `<button class="layout" title="Charts side by side or stacked">${i === 0 ? "⇅ Stack" : ""}</button>` +
         `<button class="restore hidden" title="Show the other chart again">+ chart</button>` +
         `<button class="pclose" title="Close this chart (the other one gets the space)">✕</button>`;
       bar.querySelectorAll<HTMLButtonElement>("button[data-tf]").forEach((b) => (b.onclick = () => { b.blur(); this.setPanelTf(i, b.dataset.tf as TF); }));
@@ -945,10 +1023,15 @@ class App {
         else { this.panelProfile[i] = !this.panelProfile[i]; if (this.views[i]) { this.views[i].profileOn = this.panelProfile[i]; this.views[i].ovDirty = true; } }
         this.markTabs();
       }));
+      const lay = bar.querySelector<HTMLButtonElement>(".layout")!;
+      if (i !== 0) lay.remove();
+      else lay.onclick = () => { lay.blur(); this.setStacked(!document.getElementById("main")!.classList.contains("stack")); };
       bar.querySelector<HTMLButtonElement>(".pclose")!.onclick = (e) => { (e.target as HTMLElement).blur(); this.hidePanel(i); };
       bar.querySelector<HTMLButtonElement>(".restore")!.onclick = (e) => { (e.target as HTMLElement).blur(); this.hidePanel(null); };
     });
     this.markTabs();
+    try { if (localStorage.getItem("ta.stack") === "1") this.setStacked(true); } catch { /* storage off */ }
+    try { this.bookMode = localStorage.getItem("ta.ladder") === "0" ? "book" : "ladder"; } catch { /* storage off */ }
     const sess = document.getElementById("sesstrades")!;
     sess.addEventListener("click", (e) => { if ((e.target as HTMLElement).closest("#sessclose")) this.closeSessionTrades(); });
     setInterval(() => this.dayShotClock(), 30_000);
@@ -1055,7 +1138,7 @@ class App {
       this.render(m.snapshot);
       this.renderAlerts(m.alerts);
       this.renderMovers(m.movers || [], m.scanner);
-      this.renderBook(m.book, m.tape || []);
+      this.renderBook(m.book, m.tape || [], m.vap || []);
       this.updateAvailable = !!m.update_available;
     } else if (m.type === "result") {
       const waiter = this.pending.get(m.id);
@@ -1145,6 +1228,15 @@ class App {
     });
   }
 
+  /** Charts one above the other (true) or side by side; remembered between sessions. */
+  setStacked(on: boolean) {
+    document.getElementById("main")!.classList.toggle("stack", on);
+    const b = document.querySelector<HTMLButtonElement>(".tabs .layout");
+    if (b) b.textContent = on ? "⇆ Side by side" : "⇅ Stack";
+    try { localStorage.setItem("ta.stack", on ? "1" : "0"); } catch { /* storage off */ }
+    for (const v of this.views) v.ovDirty = true;
+  }
+
   /** Close one chart so the other gets its width; null shows both again. */
   hidePanel(i: number | null) {
     this.hiddenPanel = i;
@@ -1163,24 +1255,76 @@ class App {
 
   redraw() { for (const v of this.views) v.renderDrawings(); }
 
-  renderBook(book: any, tape: any[]) {
+  bookMode: "ladder" | "book" = "ladder";
+  printSizes: number[] = [];
+
+  renderBook(book: any, tape: any[], vap: any[] = []) {
     const el = document.getElementById("l2")!;
+    const head = document.getElementById("l2head")!;
+    head.innerHTML = `Level 2 <button class="mini" id="l2mode" title="Switch between the price ladder and the venue list">${this.bookMode === "ladder" ? "Venue list" : "Ladder"}</button>`;
+    head.querySelector<HTMLButtonElement>("#l2mode")!.onclick = (e) => {
+      (e.target as HTMLElement).blur();
+      this.bookMode = this.bookMode === "ladder" ? "book" : "ladder";
+      try { localStorage.setItem("ta.ladder", this.bookMode === "ladder" ? "1" : "0"); } catch { /* storage off */ }
+      this.renderBook(book, tape, vap);
+    };
+    document.querySelector(".book")!.classList.toggle("ladder", this.bookMode === "ladder");
     const n2 = (x: number) => x.toFixed(2);
     const sz = (z: number) => (z >= 1000 ? `${(z / 100).toFixed(0)}` : `${(z / 100).toFixed(z % 100 ? 1 : 0)}`);
     if (!book) {
       el.innerHTML = `<div class="muted l2none">No Level 2 for this ticker. In Paper it needs an IBKR depth subscription (e.g. NASDAQ TotalView-OpenView + its EDS add-on).</div>`;
+    } else if (this.bookMode === "ladder") {
+      // thinkorswim-style ladder: every cent from the deepest bid to the deepest ask, sizes summed over venues,
+      // large orders (5x the median size on the book) highlighted, today's volume traded at each price
+      const bid = new Map<number, number>(), ask = new Map<number, number>(), vol = new Map<number, [number, number]>();
+      const key = (p: number) => Math.round(p * 100);
+      for (const [p, z] of book.bids) bid.set(key(p), (bid.get(key(p)) ?? 0) + z);
+      for (const [p, z] of book.asks) ask.set(key(p), (ask.get(key(p)) ?? 0) + z);
+      for (const [p, b, sl] of vap) vol.set(key(p), [b, sl]);
+      const sizes = [...bid.values(), ...ask.values()].sort((a, b) => a - b);
+      const med = sizes.length ? sizes[Math.floor(sizes.length / 2)] : 0;
+      const keys = [...bid.keys(), ...ask.keys()];
+      if (!keys.length) { el.innerHTML = `<div class="muted l2none">Book is empty</div>`; }
+      else {
+        const lo = Math.min(...keys), hi = Math.max(...keys), last = this.snap?.market?.last != null ? key(this.snap.market.last) : null;
+        const maxV = Math.max(1, ...[...vol.values()].map((v) => v[0] + v[1]));
+        let rows = "";
+        for (let k = hi; k >= lo && hi - k < 400; k--) {
+          const b = bid.get(k), a = ask.get(k), v = vol.get(k);
+          const big = (z?: number) => (z && med && z >= 5 * med ? " big" : "");
+          const vw = v ? Math.round(((v[0] + v[1]) / maxV) * 100) : 0;
+          rows += `<div class="lrow${k === last ? " last" : ""}"><span class="lb${big(b)}">${b ? sz(b) : ""}</span><span class="lp">${n2(k / 100)}</span><span class="la${big(a)}">${a ? sz(a) : ""}</span>` +
+            `<span class="lv" title="${v ? `today at ${n2(k / 100)}: bought ${v[0]} / sold ${v[1]}` : ""}"><i style="width:${vw}%"></i></span></div>`;
+        }
+        const prev = el.querySelector<HTMLElement>(".lbody")?.scrollTop;
+        el.innerHTML = `<div class="lhead"><span>Bid(00)</span><span>Price</span><span>Ask(00)</span><span>Vol</span></div><div class="lbody">${rows}</div>`;
+        const lastRow = el.querySelector<HTMLElement>(".lrow.last") ?? el.querySelector<HTMLElement>(".lrow");
+        const body = el.querySelector<HTMLElement>(".lbody")!;
+        // keep where you scrolled; re-centre only when the last price has left the visible rows
+        if (prev !== undefined) body.scrollTop = prev;
+        if (lastRow && (prev === undefined || lastRow.offsetTop - body.offsetTop < body.scrollTop || lastRow.offsetTop - body.offsetTop > body.scrollTop + body.clientHeight - 14)) {
+          body.scrollTop = lastRow.offsetTop - body.offsetTop - body.clientHeight / 2;
+        }
+      }
     } else {
       const maxZ = Math.max(1, ...book.bids.map((b: any) => b[1]), ...book.asks.map((a: any) => a[1]));
       const row = (side: string, [p, z, v]: [number, number, string]) =>
-        `<div class="l2row ${side}"><i style="width:${Math.round((z / maxZ) * 100)}%"></i><span>${n2(p)}</span><span>${sz(z)}</span><span class="muted">${v ?? ""}</span></div>`;
+        `<div class="l2row ${side}"><i style="width:${Math.round((z / maxZ) * 100)}%"></i><span>${n2(p)}</span><span>${sz(z)}</span><span class="muted">${esc(v ?? "")}</span></div>`;
       el.innerHTML = `<div class="l2head"><span>Price</span><span>Size(00)</span><span>Venue</span></div>` +
         book.asks.slice(0, 10).reverse().map((a: any) => row("ask", a)).join("") +
         `<div class="l2spread">spread ${book.asks[0] && book.bids[0] ? n2(book.asks[0][0] - book.bids[0][0]) : "—"}</div>` +
         book.bids.slice(0, 10).map((b: any) => row("bid", b)).join("");
     }
+    // time & sales: large single prints (10x the ticker's median print and $10k+) stand out
+    for (const [, , z] of tape) this.printSizes.push(z);
+    if (this.printSizes.length > 3000) this.printSizes.splice(0, this.printSizes.length - 3000);
+    const sorted = this.printSizes.slice(-1500).sort((a, b) => a - b);
+    const medP = sorted.length ? sorted[Math.floor(sorted.length / 2)] : 0;
     const ts = document.getElementById("tape")!;
-    ts.innerHTML = tape.slice().reverse().map(([t, p, z, side]: [number, number, number, string]) =>
-      `<div class="tp ${side}"><span>${new Date(t * 1000).toLocaleTimeString("en-US", { timeZone: "America/New_York", hour12: false })}</span><span>${p.toFixed(2)}</span><span>${z}</span></div>`).join("");
+    ts.innerHTML = tape.slice().reverse().map(([t, p, z, side]: [number, number, number, string]) => {
+      const big = medP && z >= 10 * medP && z * p >= 10000;
+      return `<div class="tp ${side}${big ? " bigprint" : ""}" ${big ? `title="large print: $${kfmt(z * p)}"` : ""}><span>${new Date(t * 1000).toLocaleTimeString("en-US", { timeZone: "America/New_York", hour12: false })}</span><span>${p.toFixed(2)}</span><span>${big ? `$${kfmt(z * p)}` : z}</span></div>`;
+    }).join("");
   }
 
   focus(sym: string) {
@@ -1724,6 +1868,7 @@ function keyboardMap(): string {
   return `<div class="kbhead"><b>Hotkeys</b> <span class="muted">click or press · ⇧ Shift · ^ Ctrl · A+ hold A · F12 hides · right-click chart: draw</span></div>${rows}`;
 }
 
+const kfmt = (x: number) => (x >= 1e6 ? `${(x / 1e6).toFixed(x >= 1e7 ? 0 : 1)}M` : x >= 1e3 ? `${(x / 1e3).toFixed(x >= 1e4 ? 0 : 1)}k` : `${Math.round(x)}`);
 const esc = (t: any) => String(t ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
 
 /** Circles for the session trades: entries filled, exits rings, one colour per trade. */

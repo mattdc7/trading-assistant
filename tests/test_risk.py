@@ -30,6 +30,7 @@ def test_virtual_balance_ignores_broker_and_moves_with_results(cfg, tmp_path):
     assert Dec(r2.status()["virtual_balance"]) == Dec("2007.50")
     r2.start_day(DAY + dt.timedelta(days=1), Dec("250000"))
     assert r2.limits.sizing_balance == Dec("2000")             # under $3,000: stays at $2,000 (SPEC §3)
+    assert Dec(r2.status()["virtual_balance"]) == Dec("2007.50")   # a new day never resets the account to $2,000
     r2.record_closed_trade("ABC", Dec("1100"), DAY + dt.timedelta(days=1))
     r2.start_day(DAY + dt.timedelta(days=2), Dec("250000"))
     assert r2.limits.sizing_balance == Dec("3107.50")

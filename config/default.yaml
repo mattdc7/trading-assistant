@@ -113,6 +113,7 @@ signals:                          # SPEC §2 short-setup terms (tuned later by t
 data:                             # SPEC §9, §12
   tbt_slots: 3                    # tick-by-tick tickers at once [VERIFY for this account, §16 test 7]
   slot_refresh_s: 2
+  depth_rows: 50                  # Level 2 rows per side asked from IBKR (it sends what your subscription allows)
 
 storage:                          # SPEC §12 storage policy
   db: data/market.sqlite          # order-flow bars (kept permanently), borrow, shares outstanding, backfill
