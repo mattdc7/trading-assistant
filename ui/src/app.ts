@@ -1,6 +1,6 @@
 // Trading Assistant UI, Phase 1: one ticker, 1-min and 5-sec charts, HUD, entry/exit keys (SPEC §7, §8).
 import {
-  CandlestickSeries, ColorType, createChart, createTextWatermark, CrosshairMode, IChartApi, IPriceLine,
+  CandlestickSeries, ColorType, createChart, createTextWatermark, CrosshairMode, HistogramSeries, IChartApi, IPriceLine,
   ISeriesApi, LineSeries, LineStyle, UTCTimestamp,
 } from "lightweight-charts";
 import { Action, KeyRouter } from "./keys";
@@ -14,7 +14,8 @@ type Bar = { time: number; open: number; high: number; low: number; close: numbe
 /** Footprint cells of one bar: [price, bought at the ask, sold at the bid, between]. */
 type FpRow = [number, number, number, number];
 /** A circle on the chart for an entry or exit (epoch seconds). */
-type Marker = { t: number; price: number; label: string; color: string; entry: boolean };
+// Longs: circles. Shorts: triangles pointing up for buys, down for sells. Entries hollow, exits solid.
+type Marker = { t: number; price: number; label: string; color: string; entry: boolean; short: boolean; buy: boolean };
 const TRADE_COLORS = ["#ffd54f", "#4fc3f7", "#f06292", "#aed581", "#ba68c8", "#ff8a65", "#4db6ac", "#e0e0e0"];
 const tradeColor = (n: number) => TRADE_COLORS[(n - 1) % TRADE_COLORS.length];
 type Snapshot = any; // shape defined by engine.snapshot() in engine/app.py
@@ -88,7 +89,12 @@ class ChartView {
   fpOn = false;
   profileOn = true;
   markers: Marker[] = [];
+  patterns: any[] = [];              // recent pattern signals for this ticker (engine/patterns.py)
+  patOn = true;
   getFp: (t: number) => FpRow[] | undefined = () => undefined;
+  getFlow5: (t: number) => [number, number] | undefined = () => undefined;
+  volAll!: ISeriesApi<"Histogram">;
+  volBuy!: ISeriesApi<"Histogram">;
   ovAt = 0;
   ovDirty = true;
   dead = false;
@@ -116,22 +122,29 @@ class ChartView {
         if (!res || this.tf === "1d" || this.fpOn) return res;      // footprint: candles only, so the cells are readable
         let { minValue, maxValue } = res.priceRange;
         // Only the candles and the session levels (PM/HOD/LOD/AH) size the chart, so it doesn't jump when
-        // the R lines, risk level or target move; those lines just move over a steady scale.
+        // the R lines, risk level or target move; those lines just move over a steady scale. Levels far from
+        // the candles are left off so the candles keep at least about half the height.
+        const lo0 = minValue, hi0 = maxValue, reach = Math.max(hi0 - lo0, hi0 * 0.01) * 0.6;
+        const take = (p: number) => {
+          if (p < minValue && p >= lo0 - reach) minValue = p;
+          if (p > maxValue && p <= hi0 + reach) maxValue = p;
+        };
         for (const name of ["hod", "lod", "pmh", "pml", "ahh", "ahl"]) {
           const ln = this.lines.get(name);
-          if (!ln) continue;
-          const p = ln.options().price;
-          if (p < minValue) minValue = p;
-          if (p > maxValue) maxValue = p;
+          if (ln) take(ln.options().price);
         }
-        // % lines from the session high: show every one above the candles' low plus the next one below it
+        // % lines from the session high: the next one below the candles, if it is near
         const revs = [...this.lines.entries()].filter(([k]) => k.startsWith("rev")).map(([, l]) => l.options().price).sort((a, b) => b - a);
-        for (const p of revs) {
-          if (p < minValue) { minValue = p; break; }
-        }
+        const below = revs.find((p) => p < lo0);
+        if (below !== undefined) take(below);
         return { ...res, priceRange: { minValue, maxValue } };
       },
     });
+    // volume under the candles: the whole bar red (sold) with the bought part green on top of it; gray = no buy/sell split
+    this.volAll = this.chart.addSeries(HistogramSeries, { priceScaleId: "vol", priceFormat: { type: "volume" }, lastValueVisible: false, priceLineVisible: false });
+    this.volBuy = this.chart.addSeries(HistogramSeries, { priceScaleId: "vol", priceFormat: { type: "volume" }, lastValueVisible: false, priceLineVisible: false, color: "rgba(38,166,154,0.75)" });
+    this.chart.priceScale("vol").applyOptions({ scaleMargins: { top: 0.84, bottom: 0 } });
+    this.candles.priceScale().applyOptions({ scaleMargins: { top: 0.04, bottom: 0.18 } });
     this.vwapOld = this.chart.addSeries(LineSeries, { color: "rgba(245,197,66,0.35)", lineWidth: 1, priceLineVisible: false, lastValueVisible: false });
     this.vwapNow = this.chart.addSeries(LineSeries, { color: VWAP_COLOR, lineWidth: 2, priceLineVisible: false, lastValueVisible: tf !== "1d", title: "VWAP" });
 
@@ -287,6 +300,29 @@ class ChartView {
 
   destroy() { this.dead = true; this.chart.remove(); }
 
+  /** Bought and sold volume of bar i where trade-by-trade data exists. */
+  split(i: number): [number, number] | undefined {
+    if (this.tf === "5s") return this.getFlow5(this.ep[i]);
+    const fp = this.fpFor(i);
+    if (!fp) return undefined;
+    let b = 0, s = 0;
+    for (const r of fp) { b += r[1] + r[3] / 2; s += r[2] + r[3] / 2; }
+    return [b, s];
+  }
+
+  volPoint(i: number): [any, any] {
+    const bar = this.data[i], total = bar.volume ?? 0, sp = this.split(i);
+    if (!sp || sp[0] + sp[1] <= 0) return [{ time: bar.time, value: total, color: "rgba(139,148,158,0.45)" }, { time: bar.time }];
+    const buy = total * (sp[0] / (sp[0] + sp[1]));
+    return [{ time: bar.time, value: total, color: "rgba(239,83,80,0.75)" }, { time: bar.time, value: buy }];
+  }
+
+  setVolume() {
+    const a: any[] = [], b: any[] = [];
+    for (let i = 0; i < this.data.length; i++) { const [x, y] = this.volPoint(i); a.push(x); b.push(y); }
+    this.volAll.setData(a); this.volBuy.setData(b);
+  }
+
   // ---------------------------------------------------------------- overlays (trader request 2026-12-21)
   /** Footprint of bar i: the 1-min cells it covers merged by price, or undefined without tick data. */
   fpFor(i: number): FpRow[] | undefined {
@@ -375,10 +411,10 @@ class ChartView {
     if (this.fpOn) {
       if (this.tf === "5s" || this.tf === "1d") this.hint(o, "Footprint works on the 1, 5 and 15-min charts");
       else {
-        const text = sp >= 64;
+        const text = sp >= 50;
         const step = stepFor(text ? 13 : 3);
         let any = false;
-        o.font = "10px ui-monospace, Consolas, monospace";
+        o.font = `${sp >= 64 ? 10 : 9}px ui-monospace, Consolas, monospace`;
         o.textBaseline = "middle";
         const k = (x: number) => (x >= 10000 ? `${Math.round(x / 1000)}k` : x >= 1000 ? `${(x / 1000).toFixed(1)}k` : `${x}`);
         for (let i = i0; i <= i1; i++) {
@@ -423,7 +459,31 @@ class ChartView {
       }
     }
     o.restore();
+    if (this.patOn) this.drawPatterns(o, pw);
     this.drawMarkers(o, pw);
+  }
+
+  /** Pattern tags at their bars: ▲ green above-the-low for up signals, ▼ red for down; bold when measured as an edge. */
+  drawPatterns(o: CanvasRenderingContext2D, pw: number) {
+    if (!this.patterns.length || this.tf === "1d") return;
+    o.font = "10px system-ui, sans-serif"; o.textAlign = "center"; o.textBaseline = "middle";
+    const stack = new Map<number, number>();
+    for (const p of this.patterns) {
+      const t = p.bar_t - (p.bar_t % this.sec);
+      const i = this.ep.indexOf(t);
+      if (i < 0) continue;
+      const x = this.tx(this.data[i].time);
+      const bar = this.data[i];
+      const y0 = this.candles.priceToCoordinate(p.dir > 0 ? bar.low : bar.high) as number | null;
+      if (x === null || y0 === null || x < 0 || x > pw) continue;
+      const k = stack.get(i * p.dir) ?? 0;
+      stack.set(i * p.dir, k + 1);
+      const y = y0 + p.dir * (12 + 12 * k);
+      const edge = p.stats?.edge;
+      o.fillStyle = p.dir > 0 ? (edge ? "#69f0ae" : "rgba(105,240,174,0.6)") : (edge ? "#ff8a80" : "rgba(255,138,128,0.6)");
+      o.font = `${edge ? "bold " : ""}10px system-ui, sans-serif`;
+      o.fillText(`${p.dir > 0 ? "▲" : "▼"}${p.short}${p.flow > 0 ? "+" : p.flow < 0 ? "−" : ""}`, x, y);
+    }
   }
 
   hint(o: CanvasRenderingContext2D, msg: string) {
@@ -441,8 +501,12 @@ class ChartView {
     for (const mk of this.markers) {
       const x = this.tx(ct(mk.t)), y = this.candles.priceToCoordinate(mk.price) as number | null;
       if (x === null || y === null || x < -10 || x > pw + 10) continue;
-      o.beginPath(); o.arc(x, y, 5, 0, Math.PI * 2);
-      if (mk.entry) { o.fillStyle = mk.color; o.fill(); o.strokeStyle = "#0b0e11"; o.lineWidth = 1.5; o.stroke(); }
+      o.beginPath();
+      if (mk.short) {
+        const d = mk.buy ? -1 : 1;                     // buy: points up; sell: points down
+        o.moveTo(x, y + 6 * d); o.lineTo(x - 6, y - 5 * d); o.lineTo(x + 6, y - 5 * d); o.closePath();
+      } else o.arc(x, y, 5, 0, Math.PI * 2);
+      if (!mk.entry) { o.fillStyle = mk.color; o.fill(); o.strokeStyle = "#0b0e11"; o.lineWidth = 1.5; o.stroke(); }
       else { o.strokeStyle = mk.color; o.lineWidth = 2.5; o.stroke(); }
       const txt = `${mk.label} ${mk.price.toFixed(2)}`;
       const w = o.measureText(txt).width + 6;
@@ -728,6 +792,7 @@ class ChartView {
     this.data = bars.map((b) => ({ ...b, time: ct(b.time) }));
     this.ovDirty = true;
     this.candles.setData(this.data as any);
+    this.setVolume();
     this.renderDrawings();
     this.drawMeasure();
   }
@@ -740,6 +805,8 @@ class ChartView {
     if (last && bar.time === last.time) this.data[this.data.length - 1] = bar;
     else { this.data.push(bar); this.ep.push(b.time); }
     this.candles.update(bar as any);
+    const i = this.data.length - 1, v = this.volPoint(i);
+    this.volAll.update(v[0] as any); this.volBuy.update(v[1] as any);
   }
 
   setVwap(segments: { time: number; value: number }[][]) {
@@ -752,15 +819,20 @@ class ChartView {
     };
     const old: any[] = [];
     segments.slice(0, -1).forEach((s) => { old.push(...norm(s)); if (s.length) old.push({ time: ct(s[s.length - 1].time - (s[s.length - 1].time % bucket) + bucket) }); });
+    // only at candle times: points without a candle would shift the chart's bar positions (and the overlays)
+    const have = new Set(this.data.map((b) => b.time));
     const uniq = new Map<number, any>();
-    for (const p of old) uniq.set(p.time as number, p);
+    for (const p of old) if (have.has(p.time as number)) uniq.set(p.time as number, p);
     this.vwapOld.setData([...uniq.values()].sort((a, b) => a.time - b.time));
-    this.vwapNow.setData(segments.length ? norm(segments[segments.length - 1]) : []);
+    this.vwapNow.setData(segments.length ? norm(segments[segments.length - 1]).filter((p) => have.has(p.time as number)) : []);
   }
 
   updateVwap(t: number, v: number | null) {
     if (v === null || this.tf === "1d") return;
-    try { this.vwapNow.update({ time: ct(t - (t % this.sec)), value: v }); } catch { /* new segment: next init redraws */ }
+    const tt = ct(t - (t % this.sec));
+    const last = this.data[this.data.length - 1];
+    if (!last || tt > last.time) return;              // no candle at that time yet
+    try { this.vwapNow.update({ time: tt, value: v }); } catch { /* new segment: next init redraws */ }
   }
 
   /** Keep a named horizontal line in sync; null removes it. */
@@ -812,10 +884,12 @@ class App {
   flipMode = false;          // choosing the risk level for a flip
   showPnl = false;           // today's P&L is hidden until clicked
   panelTf: TF[] = ["1m", "5s"];
-  raw = { b5s: [] as Bar[], b1m: [] as Bar[], d1: [] as Bar[], m5: [] as Bar[], vwap: [] as any[] };
-  fp = new Map<number, FpRow[]>();          // footprint cells per 1-min bar (epoch start) of the focused ticker
+  raw = { b5s: [] as Bar[], b1m: [] as Bar[], d1: [] as Bar[], m5: [] as Bar[], p1m: [] as Bar[], vwap: [] as any[] };
+  fp = new Map<number, FpRow[]>();
+  flow5 = new Map<number, [number, number]>();          // footprint cells per 1-min bar (epoch start) of the focused ticker
   panelFp = [false, false];
   panelProfile = [true, true];
+  panelPat = [true, true];
   hiddenPanel: number | null = null;
   sessMarkers: Marker[] = [];
   sessTimer = 0;
@@ -850,12 +924,23 @@ class App {
       bar.innerHTML = TFS.map((tf) => `<button data-tf="${tf}">${TF_LABEL[tf]}</button>`).join("") +
         `<span class="sp"></span><button class="tog" data-tog="profile" title="Volume at each price for the candles on screen">Vol profile</button>` +
         `<button class="tog" data-tog="fp" title="Footprint: sold at the bid × bought at the ask at each price in each candle">Footprint</button>` +
+        `<button class="tog" data-tog="pat" title="Pattern tags on the candles (▲ up / ▼ down, + flow agrees, − flow against; bold = measured edge)">Patterns</button>` +
         `<button class="restore hidden" title="Show the other chart again">+ chart</button>` +
         `<button class="pclose" title="Close this chart (the other one gets the space)">✕</button>`;
       bar.querySelectorAll<HTMLButtonElement>("button[data-tf]").forEach((b) => (b.onclick = () => { b.blur(); this.setPanelTf(i, b.dataset.tf as TF); }));
       bar.querySelectorAll<HTMLButtonElement>("button[data-tog]").forEach((b) => (b.onclick = () => {
         b.blur();
-        if (b.dataset.tog === "fp") { this.panelFp[i] = !this.panelFp[i]; this.views[i]?.setFootprint(this.panelFp[i]); }
+        if (b.dataset.tog === "fp") {
+          this.panelFp[i] = !this.panelFp[i];
+          const v = this.views[i];
+          v?.setFootprint(this.panelFp[i]);
+          if (v && this.panelFp[i] && v.data.length) {
+            // zoom in far enough to read the numbers (about 70 px per candle); the wheel zooms back out
+            const n = v.data.length, k = Math.max(4, Math.floor((v.el.clientWidth - 70) / 70));
+            v.chart.timeScale().setVisibleLogicalRange({ from: n - k, to: n + 1 } as any);
+          }
+        }
+        else if (b.dataset.tog === "pat") { this.panelPat[i] = !this.panelPat[i]; if (this.views[i]) { this.views[i].patOn = this.panelPat[i]; this.views[i].ovDirty = true; } }
         else { this.panelProfile[i] = !this.panelProfile[i]; if (this.views[i]) { this.views[i].profileOn = this.panelProfile[i]; this.views[i].ovDirty = true; } }
         this.markTabs();
       }));
@@ -942,7 +1027,8 @@ class App {
     if (m.type === "init") {
       const switched = m.symbol !== this.symbol;
       this.symbol = m.symbol;
-      this.raw = { b5s: m.bars["5s"], b1m: m.bars["1m"], d1: m.bars["1d"] || [], m5: m.bars["5m_hist"] || [], vwap: m.bars.vwap };
+      this.raw = { b5s: m.bars["5s"], b1m: m.bars["1m"], d1: m.bars["1d"] || [], m5: m.bars["5m_hist"] || [], p1m: m.bars["1m_prev"] || [], vwap: m.bars.vwap };
+      this.flow5 = new Map((m.bars.flow5 || []).map((r: number[]) => [r[0], [r[1], r[2]] as [number, number]]));
       this.fp = new Map(Object.entries(m.bars.fp || {}).map(([t, rows]) => [Number(t), rows as FpRow[]]));
       if (switched) this.closeSessionTrades();
       if (switched || !this.views.length) this.buildViews();
@@ -953,6 +1039,7 @@ class App {
       mergeBar(this.raw.b5s, m.bar5s);
       mergeBar(this.raw.b1m, m.bar1m);
       for (const [t, rows] of Object.entries(m.fp_recent || {})) this.fp.set(Number(t), rows as FpRow[]);
+      for (const r of m.flow5_recent || []) this.flow5.set(r[0], [r[1], r[2]]);
       for (const v of this.views) {
         if (v.tf === "5s") v.updateBar(m.bar5s);
         else if (v.tf === "1m") v.updateBar(m.bar1m);
@@ -990,8 +1077,10 @@ class App {
     el.innerHTML = "";
     const v = new ChartView(el, tf, this.symbol, (p) => this.onChartClick(p));
     v.getFp = (t) => this.fp.get(t);
+    v.getFlow5 = (t) => this.flow5.get(t);
     v.markers = this.sessMarkers;
     v.profileOn = this.panelProfile[i];
+    v.patOn = this.panelPat[i];
     if (this.panelFp[i]) v.setFootprint(true);
     v.draggable = () => this.draggableLines();
     v.describe = (bar) => this.describeCandle(bar);
@@ -1019,14 +1108,16 @@ class App {
       const first = today.length ? today[0].time : Infinity;
       return aggregateBars(r.m5.filter((b) => b.time < first), sec).concat(today);
     };
-    const bars = v.tf === "5s" ? r.b5s : v.tf === "1m" ? r.b1m : v.tf === "5m" || v.tf === "15m" ? multi(v.sec)
+    const firstToday = r.b1m.length ? r.b1m[0].time : Infinity;
+    const bars = v.tf === "5s" ? r.b5s : v.tf === "1m" ? r.p1m.filter((b) => b.time < firstToday).concat(r.b1m)
+      : v.tf === "5m" || v.tf === "15m" ? multi(v.sec)
       : (() => { const today = aggregateBars(r.b1m, 86400); const first = today.length ? today[0].time : Infinity;
                  return r.d1.filter((b) => b.time < first).concat(today); })();
     v.setBars(bars);
     v.setVwap(r.vwap);
-    if ((v.tf === "5m" || v.tf === "15m") && bars.length) {
-      // as many days as fit with candles at least 3 px apart
-      const fit = Math.max(40, Math.floor((v.el.clientWidth - 70) / 3));
+    if (bars.length) {
+      // every timeframe: fill the chart with as much history as fits with candles about 4 px apart
+      const fit = Math.max(40, Math.floor((v.el.clientWidth - 70) / 4));
       v.chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, bars.length - fit), to: bars.length + 4 } as any);
     }
   }
@@ -1047,6 +1138,7 @@ class App {
       bar.querySelectorAll<HTMLButtonElement>("button[data-tf]").forEach((b) => b.classList.toggle("on", b.dataset.tf === this.panelTf[i]));
       bar.querySelector('[data-tog="fp"]')?.classList.toggle("on", this.panelFp[i]);
       bar.querySelector('[data-tog="profile"]')?.classList.toggle("on", this.panelProfile[i]);
+      bar.querySelector('[data-tog="pat"]')?.classList.toggle("on", this.panelPat[i]);
       bar.querySelector(".restore")?.classList.toggle("hidden", this.hiddenPanel === null);
       bar.querySelector(".pclose")?.classList.toggle("hidden", this.hiddenPanel !== null);
     });
@@ -1152,6 +1244,7 @@ class App {
     if (this.flipMode && !s.position && !s.flip_pending) this.flipMode = false;
     const m = s.market;
     for (const v of this.views) {
+      v.patterns = s.patterns?.signals || [];
       v.line("hod", m.hod, "#e0e0e0", "HOD", LineStyle.Dashed);
       v.line("lod", m.lod, "#e0e0e0", "LOD", LineStyle.Dashed);
       v.line("pmh", m.pm_high, "#8bc34a", "PM high", LineStyle.Dotted);
@@ -1237,6 +1330,7 @@ class App {
       ${this.bandRiskRow(s)}
       ${this.borrowRow(s)}
       ${this.signalsRow(s)}
+      ${this.patternsRow(s)}
       ${this.intelRows(s)}
       <div class="row muted">PM ${f2(m.pm_high)}/${f2(m.pm_low)} · HOD/LOD ${f2(m.hod)}/${f2(m.lod)} · AH ${f2(m.ah_high)}/${f2(m.ah_low)} · VWAP ${f2(m.vwap)}</div>
       ${p ? `<div class="row">Stop <b>${f2(p.stop)}</b> · R/sh ${f2(p.r)} · open R ${p.open_r == null ? "—" : p.open_r.toFixed(2)} · unreal $${f2(p.unrealized)} · real $${f2(p.realized)}</div>
@@ -1302,6 +1396,22 @@ class App {
     }
     if ((i.macro || []).length) out += `<div class="row sig muted">macro: ${esc(i.macro.join(", "))}</div>`;
     return out;
+  }
+
+  /** Patterns on the last bars with their measured odds (never assumed): "not enough data" until recorded. */
+  patternsRow(s: Snapshot): string {
+    const p = s.patterns;
+    if (!p) return "";
+    const pc = (x: number | null | undefined) => (x == null ? "—" : `${Math.round(x * 100)}%`);
+    const sig = (p.signals || []).slice(-3).reverse().map((g: any) => {
+      const st = g.stats || {};
+      const fl = g.flow > 0 ? "flow agrees" : g.flow < 0 ? "flow against" : "flow neutral";
+      const odds = !st.n ? "no record yet" : !st.enough ? `not enough data (N=${st.n}/${p.min_n})`
+        : `${pc(st.rate)} vs ${pc(st.base)} normal (N=${st.n}, 95% ${pc(st.ci?.[0])}–${pc(st.ci?.[1])})${st.edge ? " <b>edge</b>" : " no proven edge"}`;
+      return `<span class="${g.dir > 0 ? "up" : "down"}" title="${esc(g.label)} · ${fl} · odds of +1 ATR before −1 ATR">${g.dir > 0 ? "▲" : "▼"} ${esc(g.label)}</span> <span class="muted">${fl} · ${odds}</span>`;
+    });
+    const lean = p.lean > 0 ? '<b class="up">lean UP</b>' : p.lean < 0 ? '<b class="down">lean DOWN</b>' : '<span class="muted">no measured lean</span>';
+    return `<div class="row sig">${p.demo ? '<span class="muted">DEMO (random prices, not counted) · </span>' : ""}Patterns: ${lean}${sig.length ? " · " + sig.join(" · ") : ' <span class="muted">none on the last bars</span>'}</div>`;
   }
 
   /** Short setup and order flow at a glance (SPEC §2, §5.3, §9). */
@@ -1432,12 +1542,16 @@ class App {
     const rows = (m.trades || []).map((tr: any) => {
       const lines = [...tr.entries.map((e: any) => ({ ...e, kind: "in" })), ...tr.exits.map((x: any) => ({ ...x, kind: "out" }))]
         .sort((a: any, b: any) => a.ts - b.ts)
-        .map((x: any) => `<tr class="${x.kind}"><td><b>${x.label}</b></td><td>${t(x.ts)}</td><td>${x.action === "BUY" ? "buy" : "sell"} ${x.qty}</td><td>@ ${n(x.price)}</td><td class="muted">${x.kind === "out" ? x.origin : ""}</td></tr>`).join("");
+        .map((x: any) => `<tr class="${x.kind}"><td><b>${x.label}</b></td><td>${t(x.ts)}</td><td>${x.action === "BUY" ? "buy" : "sell"} ${x.qty}</td><td>@ ${n(x.price)}</td></tr>`).join("");
       const net = tr.net == null ? `<span class="muted">open</span>` : `<b class="${Number(tr.net) >= 0 ? "up" : "down"}">${Number(tr.net) >= 0 ? "+" : "−"}$${Math.abs(Number(tr.net)).toFixed(2)}</b>`;
-      return `<tr class="hdr"><td colspan="5"><b style="color:${tradeColor(tr.n)}">● Trade ${tr.n}</b> · ${tr.side}${tr.setup && tr.setup !== tr.side ? ` · ${esc(tr.setup)}` : ""} · ${net}</td></tr>${lines}`;
+      return `<tr class="hdr"><td colspan="4"><b style="color:${tradeColor(tr.n)}">● Trade ${tr.n}</b> · ${tr.side}${tr.setup && tr.setup !== tr.side ? ` · ${esc(tr.setup)}` : ""} · ${net}</td></tr>${lines}`;
     }).join("");
-    box.innerHTML = `<div class="sthead">${esc(m.symbol)} trades ${m.day} <span class="muted">● entry ○ exit on the chart</span><button id="sessclose" class="mini" title="Close">✕</button></div>` +
+    box.innerHTML = `<div class="sthead">${esc(m.symbol)} trades ${m.day} <span class="muted">long ○ in ● out · short △▽ in ▲ out</span><button id="sessclose" class="mini" title="Close">✕</button></div>` +
       (rows ? `<table>${rows}</table>` : `<div class="muted">No trades on ${esc(m.symbol)} this session</div>`);
+    // top-right corner of the right-most chart, left of its price axis, so it covers as little as possible
+    const panels = Array.from(document.querySelectorAll<HTMLElement>(".panel")).filter((p) => !p.classList.contains("hidden"));
+    const pr = panels[panels.length - 1]?.getBoundingClientRect();
+    if (pr) { box.style.left = `${Math.max(4, pr.right - 285 - 72)}px`; box.style.top = `${pr.top + 26}px`; }
     box.classList.remove("hidden");
     this.setSessMarkers(tradeMarkers(m.trades || []));
     if (!this.sessTimer) this.sessTimer = window.setInterval(() => this.send("session_trades"), 4000);
@@ -1613,8 +1727,9 @@ function tradeMarkers(trades: any[]): Marker[] {
   const out: Marker[] = [];
   for (const tr of trades) {
     const color = tradeColor(tr.n);
-    for (const e of tr.entries) out.push({ t: e.ts, price: Number(e.price), label: e.label, color, entry: true });
-    for (const x of tr.exits) out.push({ t: x.ts, price: Number(x.price), label: x.label, color, entry: false });
+    const short = tr.side === "short";
+    for (const e of tr.entries) out.push({ t: e.ts, price: Number(e.price), label: e.label, color, entry: true, short, buy: e.action === "BUY" });
+    for (const x of tr.exits) out.push({ t: x.ts, price: Number(x.price), label: x.label, color, entry: false, short, buy: x.action === "BUY" });
   }
   return out;
 }

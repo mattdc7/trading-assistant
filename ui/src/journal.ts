@@ -32,7 +32,7 @@ const cls = (x: any) => (x == null ? "" : Number(x) > 0 ? "up" : Number(x) < 0 ?
 const now = new Date();
 let year = now.getFullYear(), month = now.getMonth() + 1;
 let day = new Date(now.toLocaleString("en-US", { timeZone: "America/New_York" })).toISOString().slice(0, 10);
-let tab: "calendar" | "day" | "tickers" | "growth" = "calendar";
+let tab: "calendar" | "day" | "tickers" | "growth" | "patterns" = "calendar";
 const pct = (x: any) => (x == null || x === "" ? "" : `${Number(x) >= 0 ? "+" : ""}${(Number(x) * 100).toFixed(1)}%`);
 
 document.querySelectorAll<HTMLButtonElement>("nav button[data-tab]").forEach((b) =>
@@ -54,6 +54,7 @@ async function show(t: typeof tab) {
   if (t === "calendar") return showMonth();
   if (t === "day") return showDay();
   if (t === "growth") return showGrowth();
+  if (t === "patterns") return showPatterns();
   return showTickers();
 }
 
@@ -220,6 +221,29 @@ async function showTickers() {
   wireShots();
 }
 
+// ---------------------------------------------------------------- pattern odds, as measured
+async function showPatterns() {
+  const r = await ask("pattern_stats");
+  $("title").textContent = "Pattern odds";
+  const st = r.stats;
+  if (!st) { $("body").innerHTML = `<p class="muted">Pattern tracking is not running.</p>`; return; }
+  const p = (x: any) => (x == null ? "" : `${(Number(x) * 100).toFixed(0)}%`);
+  const fl = (k: string) => (k === "" ? "all" : k === "1" ? "flow agrees" : k === "-1" ? "flow against" : "flow neutral");
+  const rows = Object.entries(st.patterns as Record<string, any>).sort((a, b) => b[1].n - a[1].n).map(([key, v]) => {
+    const [name, f] = key.split("|");
+    const lab = r.labels[name] || [name, 0];
+    return `<tr class="${v.enough ? "" : "dim"}"><td class="left ${lab[1] > 0 ? "up" : "down"}">${lab[1] > 0 ? "▲" : "▼"} ${esc(lab[0])}</td><td class="left">${fl(f)}</td><td>${v.n}</td>
+      <td>${v.enough ? p(v.rate) : "not enough data"}</td><td>${p(v.base)}</td><td>${v.enough ? `${p(v.ci[0])}–${p(v.ci[1])}` : ""}</td>
+      <td>${v.enough ? p(v.held_out_rate) : ""}</td><td>${v.avg_r15_atr == null ? "" : num(v.avg_r15_atr)}</td><td>${v.edge ? "<b class=\"up\">yes</b>" : ""}</td></tr>`;
+  }).join("");
+  $("body").innerHTML = `${r.demo ? `<p class="warn">DEMO: random prices. These numbers are kept in memory only and never count.</p>` : ""}
+    <p class="muted">Win = price moves 1 ATR (1-min) the signal's way before 1 ATR against, within 30 bars. Normal = the same for ordinary bars
+    (up ${p(st.base["1"])} of ${st.base_n["1"]}, down ${p(st.base["-1"])} of ${st.base_n["-1"]}). "Edge" needs ${r.min_n}+ records, a 95% lower bound
+    above normal after correcting for the ${st.tried} pattern/flow combinations tried, and the latest 30% of records (held out) above normal too.</p>
+    <div class="scroll"><table class="sheet"><tr><th>Pattern</th><th>Order flow</th><th>N</th><th>Win rate</th><th>Normal</th><th>95% range</th><th>Held-out</th><th>Avg after 15 bars (ATR, after spread)</th><th>Edge</th></tr>
+    ${rows || `<tr><td colspan="9" class="muted left">Nothing recorded yet: patterns are recorded on every watched ticker while the app runs.</td></tr>`}</table></div>`;
+}
+
 // ---------------------------------------------------------------- account growth
 async function showGrowth() {
   const r = await ask("journal_growth");
@@ -244,11 +268,17 @@ async function showGrowth() {
     const dots = pts.map((p, i) => `<circle cx="${x(i + 1)}" cy="${y(p.balance)}" r="3" class="${p.net >= 0 ? "w" : "l"}"><title>${esc(p.symbol)} ${p.day} ${money(p.net)} → ${money(p.balance)}</title></circle>`).join("");
     chart = `<svg class="growth" viewBox="0 0 ${W} ${H + 20}" width="${W}" height="${H + 20}">${ticks}${dayMarks}<line x1="${P}" x2="${W - P}" y1="${y(g.start)}" y2="${y(g.start)}" class="start"/><path d="${path}" class="eq"/>${dots}</svg>`;
   }
-  const days = (g.days || []).slice().reverse().map((d: any) => `<tr><td>${d.day}</td><td>${d.trades}</td><td class="${cls(d.net)}">${money(d.net)}</td><td>${money(d.balance)}</td></tr>`).join("");
+  // running sheet: each day's % of the principal it started with, the principal after it, and the day's amount
+  let prin = Number(g.start);
+  const days = `<tr><td></td><td></td><td>${num(prin)}</td><td></td><td></td></tr>` + (g.days || []).map((d: any) => {
+    const p = prin ? Number(d.net) / prin : 0;
+    prin += Number(d.net);
+    return `<tr><td>${d.day}</td><td class="${cls(p)}">${p >= 0 ? "" : "−"}${Math.abs(p).toFixed(4)}</td><td>${num(prin)}</td><td class="${cls(d.net)}">${Number(d.net) < 0 ? "−" : ""}${Math.abs(Number(d.net)).toFixed(2)}</td><td class="muted">${d.trades}</td></tr>`;
+  }).join("");
   $("body").innerHTML = `<div class="gstats"><span>Start <b>${money(g.start)}</b></span><span>Now <b class="${cls(g.balance - g.start)}">${money(g.balance)}</b></span>
     <span>Return <b class="${cls(g.return_pct)}">${g.return_pct == null ? "" : `${g.return_pct >= 0 ? "+" : ""}${g.return_pct.toFixed(1)}%`}</b></span>
     <span>Max drawdown <b class="down">${money(g.max_drawdown)}</b></span><span>Trades <b>${pts.length}</b></span></div>${chart}
-    <table class="sheet small"><tr><th>Day</th><th>Trades</th><th>Net</th><th>Balance</th></tr>${days}</table>
+    <table class="sheet small run"><tr><th>Date</th><th title="the day's net ÷ the principal at the start of the day">daily percent +/-</th><th>Principle</th><th>Daily amount</th><th>Trades</th></tr>${days}</table>
     <p class="muted">The virtual account the app trades with (starts at $${num(g.start)}), after every closed trade's net P&amp;L.</p>`;
 }
 

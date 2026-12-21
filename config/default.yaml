@@ -191,3 +191,8 @@ demo:
   ticker: DEMO
   start_price: 4.00
   seed: 7
+
+patterns:                         # chart/candle patterns + order flow, scored by measured results (engine/patterns.py)
+  db: data/patterns.sqlite
+  min_n: 30                       # fewer records than this: "not enough data"
+  horizon_bars: 30                # 1-min bars to wait for +1 ATR / -1 ATR

@@ -95,6 +95,7 @@ class TickerState:
         self.tape: deque = deque(maxlen=80)          # time & sales: (ts, price, size, side) newest last
         self.daily: list[dict] = []                  # daily bars before today (history from the broker)
         self.multiday: list[dict] = []               # 5-min bars of the days before today (5/15-min charts)
+        self.prev1m: list[dict] = []                 # 1-min bars of the previous day (fills the 1-min chart)
         self.cfg = cfg
         self.flow = OrderFlow()                      # order-flow values (SPEC §9)
         self.micro = MicroSignals(cfg)               # failed HOD test, weakness (SPEC §2)
@@ -216,6 +217,14 @@ class TickerState:
         if self.last is None:
             self.last = D(hist[-1][4])
         return len(out)
+
+    def seed_5s(self, bars: list) -> int:
+        """Recent 5-second bars from the broker [(start_ts, o, h, l, c, volume)] in front of the live ones."""
+        first_live = self.bars_5s.bars[0].t if self.bars_5s.bars else (self.bars_5s.current.t if self.bars_5s.current else None)
+        hist = [Bar(int(b[0]), D(b[1]), D(b[2]), D(b[3]), D(b[4]), int(b[5])) for b in sorted(bars)
+                if first_live is None or b[0] < first_live]
+        self.bars_5s.bars = hist + self.bars_5s.bars
+        return len(hist)
 
     def _new_day(self, day: dt.date) -> None:
         self.day = day

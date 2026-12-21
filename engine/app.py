@@ -11,6 +11,7 @@ from __future__ import annotations
 import datetime as dt
 import itertools
 import json
+import logging
 import sqlite3
 import time
 from dataclasses import asdict, dataclass, field
@@ -26,6 +27,8 @@ from .models import (ZERO, Action, Alert, D, EntryPreview, OrderSpec, OrderStatu
 from .orders.ledger import SymbolLedger, TrackedOrder
 from .sessions import Session, SessionClock
 from .halts import band_risk
+
+log = logging.getLogger(__name__)
 from .sizing import min_stop_distance, plan_entry
 
 REF_PREFIX = "ta"
@@ -218,6 +221,7 @@ class Engine:
         self._cid = itertools.count(1)
         self._cond_cancel_day: dt.date | None = None
         self.intel = None                            # engine.intel.Intel when phases 4-5 are wired in
+        self.patterns = None                         # engine.patterns.PatternBook (measured pattern odds)
         self.decisions: dict[int, dict] = {}         # order id -> price/quote when the app decided to send it
         self._depth = 0                     # >0 while handling an event or talking to the broker
         broker.set_listener(self.on_event)
@@ -1311,6 +1315,15 @@ class Engine:
                                     f"a 5-minute pause follows if it holds {self.cfg.halts.get('limit_state_pause_s', 15)} s")
 
     # ------------------------------------------------------------------ UI snapshot
+    def _patterns_snap(self, sym: str):
+        if self.patterns is None:
+            return None
+        try:
+            return self.patterns.snapshot(sym)
+        except Exception:  # noqa: BLE001 - pattern stats must never break the snapshot
+            log.exception("pattern snapshot failed for %s", sym)
+            return None
+
     def snapshot(self, sym: str) -> dict:
         m = self._m(sym)
         tr = self.trades.get(sym)
@@ -1335,6 +1348,7 @@ class Engine:
                            "flow": m.flow.summary(self.now())},
                "run": m.run_info(),
                "intel": self.intel.snapshot(sym) if self.intel is not None else None,
+               "patterns": self._patterns_snap(sym),
                "orders": [{"id": o.order_id, "role": o.role.value, "origin": o.origin, "qty": o.remaining,
                            "stop": f(o.spec.stop), "limit": f(o.spec.limit), "status": o.status.value,
                            "busy": o.busy} for o in led.orders.values() if o.live]}

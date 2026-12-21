@@ -263,6 +263,41 @@ class IBKRPaperAdapter(BrokerAdapter):
                         "volume": int(b.volume or 0)})
         return out
 
+    async def prev_day_1m(self, symbol: str) -> list[dict]:
+        bars = await self.ib.reqHistoricalDataAsync(self.contract(symbol), endDateTime="", durationStr="2 D",
+                                                    barSizeSetting="1 min", whatToShow="TRADES", useRTH=False,
+                                                    formatDate=2)
+        today = dt.datetime.now(ET).date()
+        out, days = [], set()
+        for b in bars or []:
+            d = b.date if isinstance(b.date, dt.datetime) else None
+            if d is None:
+                continue
+            if d.tzinfo is None:
+                d = d.replace(tzinfo=dt.timezone.utc)
+            day = d.astimezone(ET).date()
+            if day >= today:
+                continue
+            days.add(day)
+            out.append((day, {"time": int(d.timestamp()), "open": b.open, "high": b.high, "low": b.low,
+                              "close": b.close, "volume": int(b.volume or 0)}))
+        last = max(days) if days else None
+        return [b for day, b in out if day == last]
+
+    async def recent_5s(self, symbol: str) -> list:
+        bars = await self.ib.reqHistoricalDataAsync(self.contract(symbol), endDateTime="", durationStr="3600 S",
+                                                    barSizeSetting="5 secs", whatToShow="TRADES", useRTH=False,
+                                                    formatDate=2)
+        out = []
+        for b in bars or []:
+            d = b.date if isinstance(b.date, dt.datetime) else None
+            if d is None:
+                continue
+            if d.tzinfo is None:
+                d = d.replace(tzinfo=dt.timezone.utc)
+            out.append((int(d.timestamp()), b.open, b.high, b.low, b.close, int(b.volume or 0)))
+        return out
+
     async def daily_history(self, symbol: str) -> list[dict]:
         bars = await self.ib.reqHistoricalDataAsync(self.contract(symbol), endDateTime="", durationStr="1 Y",
                                                     barSizeSetting="1 day", whatToShow="TRADES", useRTH=True)

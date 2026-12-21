@@ -243,3 +243,13 @@ The demo's past-mover history is synthetic and marked "DEMO history" in the HUD.
 - **Scanner** heading above the movers table with the source, last scan time and errors. Trades and Alerts scroll separately.
 - **Hotkeys**: Shift+X panic this ticker, Shift+5 target 5R, Shift+G guard OK (the Ctrl versions still work). Ctrl stays for targets 1-3R and Flip because Shift already does something there.
 - **Journal**: Day sheet starts with Date and Setup and ends with chart links (whole day and each trade, saved after each trade and at 16:05 / 20:05 ET). Setup is filled automatically from the day type (FGD, SGD, OEGD, OEGU, GnC, FRD; thresholds in `setups` in the config) and can be corrected. Tickers tab is grouped Ticker → Setup → Pre-market → Regular hours → Close → After hours → Volume → Borrow → Trade, with % at PM high, open, HOD, % down from HOD, % at close and % close from HOD. Calendar days are tinted green/red and hovering the ticker count lists them. **Account growth** tab: the virtual balance after every trade, return and max drawdown.
+
+## Markers, volume, history, pattern odds (trader request 2026-12-21, second list)
+
+- **Trade markers**: longs are circles, shorts are triangles (pointing up for buys, down for sells); entries hollow, exits solid. They show on every timeframe, the 5-sec chart included (a VWAP/candle alignment bug hid them there).
+- **Trades box**: small, in the top-right corner of the right-hand chart.
+- **History fills the chart** on every timeframe: the previous day's 1-min bars, the last hour of 5-sec bars, five days of 5-min bars, a year of daily bars; each chart opens zoomed so the candles fill it.
+- **Volume bars** under the candles: green = bought at the ask, red = sold at the bid; gray where there's no trade-by-trade split (history).
+- **Footprint**: turning it on zooms in so the numbers are readable.
+- **Patterns** (`engine/patterns.py`): 26 candle and chart patterns plus order-flow confirmation (bar delta, delta divergence), tagged on the candles and listed in the HUD. Odds are never assumed: every signal is recorded with what happened next (+1 ATR before -1 ATR within 30 bars, and the move after 15 bars net of the spread), compared with ordinary bars, with a 95% range, a correction for the number of patterns tried, and a held-out check. Below 30 records it says "not enough data". Journal → **Pattern odds** lists them all. Demo results stay in memory and never count.
+- **Account growth**: running sheet (Date, daily percent +/-, Principle, Daily amount).

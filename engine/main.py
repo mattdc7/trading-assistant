@@ -133,6 +133,25 @@ def demo_multiday(daily: list[dict], seed: int, days: int = 4) -> list[dict]:
     return out
 
 
+def demo_prev1m(multiday: list[dict], seed: int) -> list[dict]:
+    """The demo's previous day in 1-min bars, made from its 5-min bars."""
+    if not multiday:
+        return []
+    rnd = random.Random(seed + 4)
+    day_start = multiday[-1]["time"] - 191 * 300
+    out = []
+    for b in [x for x in multiday if x["time"] >= day_start]:
+        px = b["open"]
+        for k in range(5):
+            c = b["close"] if k == 4 else round(px + (b["close"] - b["open"]) / 5 + rnd.gauss(0, 0.003) * px, 2)
+            hi = round(min(b["high"], max(px, c) * (1 + abs(rnd.gauss(0, 0.002)))), 2)
+            lo = round(max(b["low"], min(px, c) * (1 - abs(rnd.gauss(0, 0.002)))), 2)
+            out.append({"time": b["time"] + 60 * k, "open": round(px, 2), "high": max(hi, px, c), "low": min(lo, px, c),
+                        "close": c, "volume": max(100, b["volume"] // 5)})
+            px = c
+    return out
+
+
 def seed_history(broker, symbol: str, start: Decimal, seed: int, minutes: int = 90) -> Decimal:
     """Demo history from 4:00 ET today (yesterday before 4:00) up to now, so pre-market, regular and
     after-hours highs/lows all exist like on a real trading day. Every 10 s, then every 5 s for the last
@@ -174,10 +193,12 @@ def bars_payload(engine: Engine, sym: str) -> dict:
         vw.append([{"time": t, "value": float(v)} for t, v in sorted(pts.items()) if v is not None])
     out["vwap"] = vw
     out["5m_hist"] = list(m.multiday)
+    out["1m_prev"] = list(m.prev1m)
     out["15m"] = aggregate(out["1m"], 900)
     from .orderflow import footprint_rows
     day0 = min((b["time"] for b in out["1m"]), default=0)
     out["fp"] = {str(t): footprint_rows(c) for t, c in m.flow.fp.items() if t >= day0}
+    out["flow5"] = flow5_rows(m)
     out["1d"] = list(m.daily) + aggregate_days(out["1m"], engine)
     return out
 
@@ -298,7 +319,7 @@ def handle_command(engine: Engine, msg: dict) -> dict:
         n = engine.disarm(sym, "trader")
         return {"ok": True, "info": f"{n} disarmed"}
     if c in ("session_trades", "journal_month", "journal_day", "ticker_log", "journal_note", "thumb",
-             "journal_growth", "chart_data", "day_shot", "traded_today"):
+             "journal_growth", "chart_data", "day_shot", "traded_today", "pattern_stats"):
         return journal_command(engine, c, msg)
     if c == "exec_stats":
         return {"ok": True, "stats": engine.execution_stats()}
@@ -376,7 +397,7 @@ async def ui_server(engine: Engine, symbols: list[str], movers=None, on_focus=No
                                            "bar5s": m.bars_5s.current.to_json() if m.bars_5s.current else None,
                                            "bar1m": m.bars_1m.current.to_json() if m.bars_1m.current else None,
                                            "vwap": float(m.vwap) if m.vwap is not None else None,
-                                           "fp_recent": fp_recent(m),
+                                           "fp_recent": fp_recent(m), "flow5_recent": flow5_rows(m, 2),
                                            "scanner": SCANNER,
                                            "movers": mv, "update_available": UPDATE["available"],
                                            **book_payload(engine, s),
@@ -393,6 +414,12 @@ async def ui_server(engine: Engine, symbols: list[str], movers=None, on_focus=No
 UPDATE = {"available": False}
 # what the scanner is doing, shown above the movers table: source, last good scan, rows, last error
 SCANNER: dict = {"source": "", "last_ok": None, "candidates": 0, "error": None}
+
+
+def flow5_rows(m, last: int = 0) -> list:
+    """5-second bars' buy and sell volume [[t, bought, sold], ...] for the volume bars under the candles."""
+    bars = list(m.flow.b5.bars) + ([m.flow.b5.current] if m.flow.b5.current is not None else [])
+    return [[b.t, b.buy, b.sell] for b in (bars[-last:] if last else bars)]
 
 
 def fp_recent(m) -> dict:
@@ -431,7 +458,7 @@ async def guard_loop(engine: Engine, interval: float) -> None:
 
 # ------------------------------------------------------------------ journal (trader request 2026-12-20)
 JOURNAL_CMDS = {"session_trades", "journal_month", "journal_day", "ticker_log", "journal_note", "exec_stats",
-                "journal_growth"}
+                "journal_growth", "pattern_stats"}
 
 def journal_command(engine: Engine, c: str, msg: dict) -> dict:
     import base64
@@ -467,6 +494,13 @@ def journal_command(engine: Engine, c: str, msg: dict) -> dict:
             return {"ok": False, "error": "unknown journal field"}
         J.set_note(engine.store, scope, key, field, str(msg.get("value", ""))[:500])
         return {"ok": True}
+    if c == "pattern_stats":
+        pb = engine.patterns
+        if pb is None:
+            return {"ok": True, "stats": None}
+        from .patterns import PATTERNS
+        return {"ok": True, "stats": pb.stats(force=True), "labels": {k: [v[0], v[1]] for k, v in PATTERNS.items()},
+                "demo": pb.demo, "min_n": pb.min_n}
     if c == "journal_growth":
         start = float(engine.cfg.get("account", {}).get("virtual_start", 2000))
         return {"ok": True, "growth": J.growth(engine.store, clock, start)}
@@ -545,6 +579,9 @@ def build_intel(cfg, engine, tracker, *, demo: bool):
     intel.borrow = BorrowTracker(cfg, engine, writer, None if demo else ShortFile())
     if demo:
         intel.borrow.fee_model = demo_fee_model(engine)
+    from .patterns import PatternBook
+    # demo prices are a random walk: their pattern results live in memory only and never count
+    PatternBook(cfg, engine, ":memory:" if demo else str(cfg.get("patterns", {}).get("db", "data/patterns.sqlite")), demo=demo)
     return intel
 
 
@@ -663,6 +700,7 @@ async def run_demo(cfg, symbol: str) -> None:
     last = seed_history(broker, symbol, start, int(cfg.demo.seed))
     engine._m(symbol).daily = demo_daily(start, int(cfg.demo.seed))
     engine._m(symbol).multiday = demo_multiday(engine._m(symbol).daily, int(cfg.demo.seed))
+    engine._m(symbol).prev1m = demo_prev1m(engine._m(symbol).multiday, int(cfg.demo.seed))
     engine.start_day()
     engine.reconcile()
     engine.alert("info", None, "DEMO MODE: simulated broker and synthetic prices. No orders reach IBKR.")
@@ -710,6 +748,8 @@ async def run_paper(cfg, symbol: str) -> None:
         engine._m(symbol).daily = await broker.daily_history(symbol)
         engine._m(symbol).seed_history(await broker.intraday_history(symbol))
         engine._m(symbol).multiday = await broker.multiday_history(symbol)
+        engine._m(symbol).prev1m = await broker.prev_day_1m(symbol)
+        engine._m(symbol).seed_5s(await broker.recent_5s(symbol))
     except Exception:  # noqa: BLE001
         log.exception("history request failed")
     engine.start_day()
@@ -763,7 +803,9 @@ async def run_paper(cfg, symbol: str) -> None:
             log.exception("daily history failed for %s", s)
         try:
             engine._m(s).multiday = await broker.multiday_history(s)
-        except Exception:  # noqa: BLE001 - the 5/15-min charts then show today only
+            engine._m(s).prev1m = await broker.prev_day_1m(s)
+            engine._m(s).seed_5s(await broker.recent_5s(s))
+        except Exception:  # noqa: BLE001 - the charts then start at today / at the app start
             log.exception("multi-day history failed for %s", s)
         await load_intraday(s)
 
