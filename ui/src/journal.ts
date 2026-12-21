@@ -230,18 +230,18 @@ async function showPatterns() {
   const p = (x: any) => (x == null ? "" : `${(Number(x) * 100).toFixed(0)}%`);
   const fl = (k: string) => (k === "" ? "all" : k === "1" ? "flow agrees" : k === "-1" ? "flow against" : "flow neutral");
   const rows = Object.entries(st.patterns as Record<string, any>).sort((a, b) => b[1].n - a[1].n).map(([key, v]) => {
-    const [name, f] = key.split("|");
+    const [name, tf, f] = key.split("|");
     const lab = r.labels[name] || [name, 0];
-    return `<tr class="${v.enough ? "" : "dim"}"><td class="left ${lab[1] > 0 ? "up" : "down"}">${lab[1] > 0 ? "▲" : "▼"} ${esc(lab[0])}</td><td class="left">${fl(f)}</td><td>${v.n}</td>
+    return `<tr class="${v.enough ? "" : "dim"}"><td class="left ${lab[1] > 0 ? "up" : "down"}">${lab[1] > 0 ? "▲" : "▼"} ${esc(lab[0])}</td><td>${esc(tf)}</td><td class="left">${fl(f)}</td><td>${v.n}</td><td>${v.days}</td>
       <td>${v.enough ? p(v.rate) : "not enough data"}</td><td>${p(v.base)}</td><td>${v.enough ? `${p(v.ci[0])}–${p(v.ci[1])}` : ""}</td>
       <td>${v.enough ? p(v.held_out_rate) : ""}</td><td>${v.avg_r15_atr == null ? "" : num(v.avg_r15_atr)}</td><td>${v.edge ? "<b class=\"up\">yes</b>" : ""}</td></tr>`;
   }).join("");
   $("body").innerHTML = `${r.demo ? `<p class="warn">DEMO: random prices. These numbers are kept in memory only and never count.</p>` : ""}
     <p class="muted">Win = price moves 1 ATR (1-min) the signal's way before 1 ATR against, within 30 bars. Normal = the same for ordinary bars
-    (up ${p(st.base["1"])} of ${st.base_n["1"]}, down ${p(st.base["-1"])} of ${st.base_n["-1"]}). "Edge" needs ${r.min_n}+ records, a 95% lower bound
+    (1-min: up ${p(st.base["1m|1"])}, down ${p(st.base["1m|-1"])}). "Edge" needs ${r.min_n}+ records from ${r.min_days}+ ticker-days, a 95% lower bound
     above normal after correcting for the ${st.tried} pattern/flow combinations tried, and the latest 30% of records (held out) above normal too.</p>
-    <div class="scroll"><table class="sheet"><tr><th>Pattern</th><th>Order flow</th><th>N</th><th>Win rate</th><th>Normal</th><th>95% range</th><th>Held-out</th><th>Avg after 15 bars (ATR, after spread)</th><th>Edge</th></tr>
-    ${rows || `<tr><td colspan="9" class="muted left">Nothing recorded yet: patterns are recorded on every watched ticker while the app runs.</td></tr>`}</table></div>`;
+    <div class="scroll"><table class="sheet"><tr><th>Pattern</th><th>Chart</th><th>Order flow</th><th>N</th><th title="different ticker + day pairs: signals on one ticker and day move together, so the range counts these">Ticker-days</th><th>Win rate</th><th>Normal</th><th>95% range</th><th>Held-out</th><th>Avg after 15 bars (ATR, after spread)</th><th>Edge</th></tr>
+    ${rows || `<tr><td colspan="11" class="muted left">Nothing recorded yet: patterns are recorded on every watched ticker while the app runs.</td></tr>`}</table></div>`;
 }
 
 // ---------------------------------------------------------------- account growth

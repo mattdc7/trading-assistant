@@ -5,13 +5,15 @@ Published tests of candlestick and chart patterns are mixed: most find little or
 patterns tried) and trading costs are accounted for. So nothing here assumes a pattern works. Every signal is
 recorded with what happened next, and the app shows a pattern's odds only from those records:
 
-- outcome: did price move 1 ATR(14, 1-min) in the signal's direction before 1 ATR against it, within 30 bars
+- timeframes: 1, 5 and 15-min bars (40-bar lookback each, so setups up to about 10 hours), odds kept apart
+- outcome: did price move 1 ATR(14, that timeframe) in the signal's direction before 1 ATR against it, within 30 bars
   (a bar touching both counts as a loss); also the move after 5 and 15 bars, in ATR, after the spread
 - base rate: the same outcome from ordinary bars (sampled every 5th bar, both directions), so a pattern is
   compared with "any bar on these stocks", not with 50%
 - confidence: Wilson interval; "edge" only when the lower bound beats the base rate with a Bonferroni
   correction for the number of patterns tried, and the later 30% of the records (held out) also beat it
-- below `min_n` records a pattern shows "not enough data"
+- signals on the same ticker and day move together, so the range and the edge test count ticker-days
+- below `min_n` records or `min_ticker_days` ticker-days a pattern shows "not enough data"
 - demo data (a random walk) is kept in memory only and never counts
 
 Order flow joins each signal as confirm / against / neutral: the signal bar's delta (bought - sold at the
@@ -40,18 +42,27 @@ PATTERNS = {
     "hl_break": ("Higher low, high broken", 1), "lh_break": ("Lower high, low broken", -1),
     "vwap_reclaim": ("VWAP reclaim", 1), "vwap_loss": ("VWAP lost", -1),
     "delta_div_bull": ("Buying at a new low", 1), "delta_div_bear": ("Selling at a new high", -1),
+    "falling_wedge": ("Falling wedge break", 1), "rising_wedge": ("Rising wedge break", -1),
+    "sym_triangle_up": ("Pennant/sym. triangle up", 1), "sym_triangle_down": ("Pennant/sym. triangle down", -1),
+    "channel_break_up": ("Down channel broken up", 1), "channel_break_down": ("Up channel broken down", -1),
+    "inv_head_shoulders": ("Inverse head & shoulders", 1), "head_shoulders": ("Head & shoulders", -1),
+    "triple_bottom": ("Triple bottom", 1), "triple_top": ("Triple top", -1),
+    "abc_bull": ("ABC pullback, B broken", 1), "abc_bear": ("ABC bounce, B broken", -1),
 }
 SHORT = {"hammer": "Ham", "shooting_star": "SS", "bull_engulf": "BE", "bear_engulf": "BE", "morning_star": "MS",
          "evening_star": "ES", "three_soldiers": "3W", "three_crows": "3B", "inside_up": "IB", "inside_down": "IB",
          "marubozu_up": "WB", "marubozu_down": "WB", "bull_flag": "Flag", "bear_flag": "Flag", "double_bottom": "DB",
          "double_top": "DT", "range_break_up": "Rng", "range_break_down": "Rng", "asc_triangle": "Tri",
          "desc_triangle": "Tri", "hl_break": "HL", "lh_break": "LH", "vwap_reclaim": "VW", "vwap_loss": "VW",
-         "delta_div_bull": "Δdiv", "delta_div_bear": "Δdiv"}
+         "delta_div_bull": "Δdiv", "delta_div_bear": "Δdiv", "falling_wedge": "Wdg", "rising_wedge": "Wdg",
+         "sym_triangle_up": "Pen", "sym_triangle_down": "Pen", "channel_break_up": "Chn", "channel_break_down": "Chn",
+         "inv_head_shoulders": "iH&S", "head_shoulders": "H&S", "triple_bottom": "TB", "triple_top": "TT",
+         "abc_bull": "ABC", "abc_bear": "ABC"}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS pattern_events (id INTEGER PRIMARY KEY, ts REAL, day TEXT, symbol TEXT, bar_t INTEGER,
   name TEXT, dir INTEGER, flow INTEGER, price REAL, atr REAL, spread REAL,
-  hit INTEGER, r5 REAL, r15 REAL, resolved INTEGER DEFAULT 0);
+  hit INTEGER, r5 REAL, r15 REAL, resolved INTEGER DEFAULT 0, tf TEXT DEFAULT '1m');
 CREATE INDEX IF NOT EXISTS pe_name ON pattern_events (name, resolved);
 """
 
@@ -70,6 +81,21 @@ def _bars(raw) -> list[B]:
     return [B(int(b.t), float(b.o), float(b.h), float(b.l), float(b.c), float(b.v)) for b in raw]
 
 
+TIMEFRAMES = (("1m", 60), ("5m", 300), ("15m", 900))
+
+
+def _agg(bars: list[B], sec: int) -> list[B]:
+    out: list[B] = []
+    for b in bars:
+        t = b.t - b.t % sec
+        if out and out[-1].t == t:
+            o = out[-1]
+            o.h, o.l, o.c, o.v = max(o.h, b.h), min(o.l, b.l), b.c, o.v + b.v
+        else:
+            out.append(B(t, b.o, b.h, b.l, b.c, b.v))
+    return out
+
+
 def atr(bars: list[B], n: int = 14) -> float | None:
     if len(bars) < n + 1:
         return None
@@ -81,9 +107,10 @@ def _pivots(bars: list[B], k: int = 2) -> tuple[list[int], list[int]]:
     hi, lo = [], []
     for i in range(k, len(bars) - k):
         w = bars[i - k:i + k + 1]
-        if bars[i].h == max(x.h for x in w):
+        # a top/bottom shared by neighbouring bars counts once (the first of them)
+        if bars[i].h == max(x.h for x in w) and not (hi and i - hi[-1] <= k and bars[hi[-1]].h == bars[i].h):
             hi.append(i)
-        if bars[i].l == min(x.l for x in w):
+        if bars[i].l == min(x.l for x in w) and not (lo and i - lo[-1] <= k and bars[lo[-1]].l == bars[i].l):
             lo.append(i)
     return hi, lo
 
@@ -185,6 +212,7 @@ def detect(bars: list[B], a: float, vwap_prev: float | None = None, vwap_now: fl
             out.append("hl_break")
         if h2 < h1 and b.c < l2 <= p.c and "desc_triangle" not in out:
             out.append("lh_break")
+    out += _multi(look, hi, lw, b, p, a)
     # ---- range break: 8 bars within 1.5 ATR, then a close outside
     box = bars[-9:-1]
     top, bot = max(x.h for x in box), min(x.l for x in box)
@@ -206,6 +234,77 @@ def detect(bars: list[B], a: float, vwap_prev: float | None = None, vwap_now: fl
             out.append("delta_div_bear")
         if b.l < min(x.l for x in last20) and delta > 0.2 * b.v:
             out.append("delta_div_bull")
+    return out
+
+
+def _line(i1: int, y1: float, i2: int, y2: float, x: int) -> float:
+    return y1 + (y2 - y1) * (x - i1) / (i2 - i1)
+
+
+def _multi(look: list[B], hi: list[int], lw: list[int], b: B, p: B, a: float) -> list[str]:
+    """Multi-candle setups from the pivots of the last 40 bars: wedges, pennants, channels, head & shoulders,
+    triple tops/bottoms and ABC moves. Each one only fires on the bar that breaks its line or level."""
+    out: list[str] = []
+    x = len(look)                                     # the current bar, in `look` positions
+    if len(hi) >= 2 and len(lw) >= 2:
+        (h1, h2), (l1, l2) = hi[-2:], lw[-2:]
+        if h2 != h1 and l2 != l1:
+            sh = (look[h2].h - look[h1].h) / (h2 - h1)          # slope of the highs per bar
+            sl = (look[l2].l - look[l1].l) / (l2 - l1)          # slope of the lows
+            top = _line(h1, look[h1].h, h2, look[h2].h, x)
+            bot = _line(l1, look[l1].l, l2, look[l2].l, x)
+            top_p = _line(h1, look[h1].h, h2, look[h2].h, x - 1)
+            bot_p = _line(l1, look[l1].l, l2, look[l2].l, x - 1)
+            up_break, dn_break = b.c > top >= 0 and p.c <= top_p, b.c < bot and p.c >= bot_p
+            flat = 0.02 * a
+            if sh > flat and sl > flat:                        # both rising
+                if sl > sh * 1.3 and dn_break:
+                    out.append("rising_wedge")                 # lows rising faster: converging up
+                elif abs(sh - sl) <= 0.3 * max(sh, sl) and dn_break:
+                    out.append("channel_break_down")
+            if sh < -flat and sl < -flat:                      # both falling
+                if -sh > -sl * 1.3 and up_break:
+                    out.append("falling_wedge")
+                elif abs(sh - sl) <= 0.3 * max(-sh, -sl) and up_break:
+                    out.append("channel_break_up")
+            if sh < -flat and sl > flat:                       # converging from both sides
+                if up_break:
+                    out.append("sym_triangle_up")
+                elif dn_break:
+                    out.append("sym_triangle_down")
+    if len(hi) >= 3:
+        i, j, k = hi[-3:]
+        ls, hd, rs = look[i].h, look[j].h, look[k].h
+        neck = min(x_.l for x_ in look[i:k + 1])
+        if hd - max(ls, rs) >= 0.5 * a and abs(ls - rs) <= 0.5 * a and b.c < neck <= p.c:
+            out.append("head_shoulders")
+        if max(ls, hd, rs) - min(ls, hd, rs) <= 0.3 * a and k - i >= 8 and b.c < neck <= p.c:
+            out.append("triple_top")
+    if len(lw) >= 3:
+        i, j, k = lw[-3:]
+        ls, hd, rs = look[i].l, look[j].l, look[k].l
+        neck = max(x_.h for x_ in look[i:k + 1])
+        if min(ls, rs) - hd >= 0.5 * a and abs(ls - rs) <= 0.5 * a and b.c > neck >= p.c:
+            out.append("inv_head_shoulders")
+        if max(ls, hd, rs) - min(ls, hd, rs) <= 0.3 * a and k - i >= 8 and b.c > neck >= p.c:
+            out.append("triple_bottom")
+    # ABC: the last four turning points alternate high/low
+    piv = sorted([(i, "H", look[i].h) for i in hi] + [(i, "L", look[i].l) for i in lw])
+    alt: list[tuple] = []
+    for q in piv:
+        if alt and alt[-1][1] == q[1]:
+            if (q[1] == "H" and q[2] >= alt[-1][2]) or (q[1] == "L" and q[2] <= alt[-1][2]):
+                alt[-1] = q
+            continue
+        alt.append(q)
+    if len(alt) >= 4:
+        s0, pa, pb, pc = alt[-4:]
+        if s0[1] == "H" and pa[2] < s0[2] and pb[2] < s0[2] and pc[2] < pa[2] and s0[2] - pc[2] >= 2 * a \
+                and b.c > pb[2] >= p.c:
+            out.append("abc_bull")                       # down A, bounce B, lower C, then back over B
+        if s0[1] == "L" and pa[2] > s0[2] and pb[2] > s0[2] and pc[2] > pa[2] and pc[2] - s0[2] >= 2 * a \
+                and b.c < pb[2] <= p.c:
+            out.append("abc_bear")
     return out
 
 
@@ -248,6 +347,10 @@ class PatternBook:
         self.horizon = int(pc.get("horizon_bars", 30))
         self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self.db.executescript(SCHEMA)
+        cols = [r[1] for r in self.db.execute("PRAGMA table_info(pattern_events)")]
+        if "tf" not in cols:                                  # records from before 5/15-min were added
+            self.db.execute("ALTER TABLE pattern_events ADD COLUMN tf TEXT DEFAULT '1m'")
+        self.min_days = int(pc.get("min_ticker_days", 10))
         self.latest: dict[str, list[dict]] = {}       # symbol -> signals on its last few bars
         self._stats: dict | None = None
         self._stats_at = 0.0
@@ -261,18 +364,31 @@ class PatternBook:
         m = self.engine._m(sym)
         if not any(tf == "1m" for tf, _ in m.completed):
             return
-        raw = m.bars_1m.bars[-80:]
+        raw = m.bars_1m.bars[-41 * 15:]
         if not raw or self._seen.get(sym) == raw[-1].t:
             return
         self._seen[sym] = raw[-1].t
-        bars = _bars(raw)
-        self.resolve(sym, bars)
+        one = _bars(raw)
+        flow = {f.t: f for f in list(m.flow.m1.bars)[-41 * 15:]}
+        q = m.quote
+        spread = float(q.ask - q.bid) if q is not None and q.ask and q.bid else 0.0
+        end = one[-1].t + 60                                 # the minute that just closed ends here
+        for tf, sec in TIMEFRAMES:
+            if end % sec:
+                continue                                     # a 5/15-min bar closes only on its boundary
+            bars = one[-80:] if sec == 60 else _agg(one, sec)[-80:]
+            if not bars or bars[-1].t + sec != end:
+                continue
+            self._on_bar(sym, ts, tf, sec, bars, m, flow, spread)
+
+    def _on_bar(self, sym, ts, tf, sec, bars, m, flow, spread) -> None:
+        self.resolve(sym, bars, tf)
         a = atr(bars)
         if not a:
             return
-        fb = {f.t: f for f in list(m.flow.m1.bars)[-5:]}
-        f = fb.get(bars[-1].t)
-        delta = None if f is None or f.v == 0 else float(f.buy - f.sell)
+        fl_bars = [flow.get(t) for t in range(bars[-1].t, bars[-1].t + sec, 60)]
+        got = [f for f in fl_bars if f is not None and f.v]
+        delta = float(sum(f.buy - f.sell for f in got)) if got else None
         pts = m.vwap_segments[-1].points if m.vwap_segments else []
         vnow = float(pts[-1][1]) if pts and pts[-1][1] is not None else None
         vprev = None
@@ -280,30 +396,29 @@ class PatternBook:
             if t_ < bars[-1].t and v_ is not None:
                 vprev = float(v_)
                 break
-        q = m.quote
-        spread = float(q.ask - q.bid) if q is not None and q.ask and q.bid else 0.0
         names = detect(bars, a, vprev, vnow, delta)
         day = self.engine.clock.to_et(bars[-1].t).date().isoformat()
+        ins = ("INSERT INTO pattern_events (ts, day, symbol, bar_t, name, dir, flow, price, atr, spread, tf) "
+               "VALUES (?,?,?,?,?,?,?,?,?,?,?)")
         sigs = []
         for nm in names:
             d = PATTERNS[nm][1]
             fl = flow_state(d, delta, bars[-1].v)
-            self.db.execute("INSERT INTO pattern_events (ts, day, symbol, bar_t, name, dir, flow, price, atr, spread) "
-                            "VALUES (?,?,?,?,?,?,?,?,?,?)", (ts, day, sym, bars[-1].t, nm, d, fl, bars[-1].c, a, spread))
-            sigs.append({"name": nm, "label": PATTERNS[nm][0], "short": SHORT[nm], "dir": d, "flow": fl,
+            self.db.execute(ins, (ts, day, sym, bars[-1].t, nm, d, fl, bars[-1].c, a, spread, tf))
+            sigs.append({"name": nm, "label": PATTERNS[nm][0], "short": SHORT[nm], "dir": d, "flow": fl, "tf": tf,
                          "bar_t": bars[-1].t, "price": bars[-1].c})
-        # base rate: every 5th bar, both directions
-        self._count[sym] = self._count.get(sym, 0) + 1
-        if self._count[sym] % 5 == 0:
+        # base rate: every 5th bar of each timeframe, both directions
+        key = f"{sym}|{tf}"
+        self._count[key] = self._count.get(key, 0) + 1
+        if self._count[key] % 5 == 0:
             for d in (1, -1):
-                self.db.execute("INSERT INTO pattern_events (ts, day, symbol, bar_t, name, dir, flow, price, atr, spread) "
-                                "VALUES (?,?,?,?,?,?,0,?,?,?)", (ts, day, sym, bars[-1].t, "_base", d, bars[-1].c, a, spread))
-        keep = [s for s in self.latest.get(sym, []) if bars[-1].t - s["bar_t"] <= 600]
+                self.db.execute(ins, (ts, day, sym, bars[-1].t, "_base", d, 0, bars[-1].c, a, spread, tf))
+        keep = [s_ for s_ in self.latest.get(sym, []) if bars[-1].t - s_["bar_t"] <= 3600]
         self.latest[sym] = (keep + sigs)[-12:]
 
-    def resolve(self, sym: str, bars: list[B]) -> None:
-        rows = self.db.execute("SELECT id, bar_t, dir, price, atr, spread FROM pattern_events WHERE symbol=? AND resolved=0",
-                               (sym,)).fetchall()
+    def resolve(self, sym: str, bars: list[B], tf: str = "1m") -> None:
+        rows = self.db.execute("SELECT id, bar_t, dir, price, atr, spread FROM pattern_events "
+                               "WHERE symbol=? AND resolved=0 AND tf=?", (sym, tf)).fetchall()
         for rid, bt, d, px, a, spread in rows:
             after = [b for b in bars if b.t > bt]
             if not after and bars and bars[0].t > bt:
@@ -327,40 +442,53 @@ class PatternBook:
 
     # ------------------------------------------------------------------ statistics
     def stats(self, force: bool = False) -> dict:
+        """Per pattern and timeframe (all order flow, and each flow state). Signals on the same ticker and day
+        are not independent, so the range and the edge test count ticker-days, not signals."""
         if not force and self._stats is not None and time.time() - self._stats_at < 60:
             return self._stats
-        rows = self.db.execute("SELECT name, dir, flow, hit, r15, ts FROM pattern_events WHERE resolved=1 ORDER BY ts").fetchall()
-        base = {1: [0, 0], -1: [0, 0]}
+        rows = self.db.execute("SELECT name, dir, flow, hit, r15, ts, symbol, day, tf FROM pattern_events "
+                               "WHERE resolved=1 ORDER BY ts").fetchall()
+        base: dict[tuple, list] = {}
         by: dict[tuple, list] = {}
-        for name, d, fl, hit, r15, ts in rows:
+        for name, d, fl, hit, r15, ts, sym, day, tf in rows:
             if name == "_base":
-                base[d][0] += hit or 0
-                base[d][1] += 1
+                b = base.setdefault((tf, d), [0, 0])
+                b[0] += hit or 0
+                b[1] += 1
                 continue
-            for key in ((name, None), (name, fl)):
-                by.setdefault(key, []).append((hit or 0, r15))
-        tried = max(1, len(PATTERNS) * 3)
+            for key in ((name, tf, None), (name, tf, fl)):
+                by.setdefault(key, []).append((hit or 0, r15, f"{sym}|{day}"))
+        tried = max(1, len(PATTERNS) * 3 * len(TIMEFRAMES))
         z = z_for(0.05 / tried)
         out = {}
-        for (name, fl), xs in by.items():
+        for (name, tf, fl), xs in by.items():
             n = len(xs)
-            k = sum(h for h, _ in xs)
+            k = sum(h for h, _, _ in xs)
+            clusters: dict[str, list] = {}
+            for h, _, c in xs:
+                clusters.setdefault(c, []).append(h)
+            n_eff = len(clusters)
+            k_eff = sum(sum(v) / len(v) for v in clusters.values())     # each ticker-day counts once
             d = PATTERNS[name][1]
-            b = base[d]
-            br = b[0] / b[1] if b[1] else None
-            lo, hi = wilson(k, n)
-            lo_adj, _ = wilson(k, n, z)
+            bb = base.get((tf, d))
+            br = bb[0] / bb[1] if bb and bb[1] else None
+            lo, hi = wilson(round(k_eff), n_eff)
+            lo_adj, _ = wilson(round(k_eff), n_eff, z)
             cut = int(n * 0.7)
             test = xs[cut:]
-            t_rate = sum(h for h, _ in test) / len(test) if test else None
-            r15 = [r for _, r in xs if r is not None]
-            out[f"{name}|{'' if fl is None else fl}"] = {
-                "n": n, "rate": round(k / n, 3), "ci": [round(lo, 3), round(hi, 3)], "base": None if br is None else round(br, 3),
-                "avg_r15_atr": round(sum(r15) / len(r15), 3) if r15 else None, "held_out_rate": None if t_rate is None else round(t_rate, 3),
-                "edge": bool(n >= self.min_n and br is not None and lo_adj > br and t_rate is not None and t_rate > br),
-                "enough": n >= self.min_n}
-        self._stats = {"patterns": out, "base": {str(d): (None if v[1] == 0 else round(v[0] / v[1], 3)) for d, v in base.items()},
-                       "base_n": {str(d): v[1] for d, v in base.items()}, "tried": tried}
+            t_rate = sum(h for h, _, _ in test) / len(test) if test else None
+            r15 = [r for _, r, _ in xs if r is not None]
+            enough = n >= self.min_n and n_eff >= self.min_days
+            out[f"{name}|{tf}|{'' if fl is None else fl}"] = {
+                "n": n, "days": n_eff, "rate": round(k / n, 3), "ci": [round(lo, 3), round(hi, 3)],
+                "base": None if br is None else round(br, 3),
+                "avg_r15_atr": round(sum(r15) / len(r15), 3) if r15 else None,
+                "held_out_rate": None if t_rate is None else round(t_rate, 3),
+                "edge": bool(enough and br is not None and lo_adj > br and t_rate is not None and t_rate > br),
+                "enough": enough}
+        self._stats = {"patterns": out, "tried": tried,
+                       "base": {f"{tf}|{d}": round(v[0] / v[1], 3) for (tf, d), v in base.items() if v[1]},
+                       "base_n": {f"{tf}|{d}": v[1] for (tf, d), v in base.items()}}
         self._stats_at = time.time()
         return self._stats
 
@@ -368,11 +496,11 @@ class PatternBook:
         st = self.stats()
         sigs = []
         for s in self.latest.get(sym, []):
-            one = st["patterns"].get(f"{s['name']}|{s['flow']}") or st["patterns"].get(f"{s['name']}|") or {}
+            one = st["patterns"].get(f"{s['name']}|{s['tf']}|{s['flow']}") or st["patterns"].get(f"{s['name']}|{s['tf']}|") or {}
             sigs.append({**s, "stats": one})
         # a simple read of the latest bar: signals that have shown an edge count; untested ones don't
         last_t = max((s["bar_t"] for s in sigs), default=None)
         now = [s for s in sigs if s["bar_t"] == last_t]
         lean = sum(s["dir"] for s in now if s["stats"].get("edge"))
         return {"signals": sigs[-8:], "lean": 0 if not lean else (1 if lean > 0 else -1), "demo": self.demo,
-                "base": st["base"], "base_n": st["base_n"], "min_n": self.min_n}
+                "base": st["base"], "base_n": st["base_n"], "min_n": self.min_n, "min_days": self.min_days}

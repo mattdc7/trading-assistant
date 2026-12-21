@@ -469,6 +469,7 @@ class ChartView {
     o.font = "10px system-ui, sans-serif"; o.textAlign = "center"; o.textBaseline = "middle";
     const stack = new Map<number, number>();
     for (const p of this.patterns) {
+      if (p.tf !== this.tf && !(this.tf === "5s" && p.tf === "1m")) continue;      // each chart shows its own timeframe's
       const t = p.bar_t - (p.bar_t % this.sec);
       const i = this.ep.indexOf(t);
       if (i < 0) continue;
@@ -1406,9 +1407,9 @@ class App {
     const sig = (p.signals || []).slice(-3).reverse().map((g: any) => {
       const st = g.stats || {};
       const fl = g.flow > 0 ? "flow agrees" : g.flow < 0 ? "flow against" : "flow neutral";
-      const odds = !st.n ? "no record yet" : !st.enough ? `not enough data (N=${st.n}/${p.min_n})`
-        : `${pc(st.rate)} vs ${pc(st.base)} normal (N=${st.n}, 95% ${pc(st.ci?.[0])}–${pc(st.ci?.[1])})${st.edge ? " <b>edge</b>" : " no proven edge"}`;
-      return `<span class="${g.dir > 0 ? "up" : "down"}" title="${esc(g.label)} · ${fl} · odds of +1 ATR before −1 ATR">${g.dir > 0 ? "▲" : "▼"} ${esc(g.label)}</span> <span class="muted">${fl} · ${odds}</span>`;
+      const odds = !st.n ? "no record yet" : !st.enough ? `not enough data (N=${st.n}/${p.min_n}, ${st.days}/${p.min_days} ticker-days)`
+        : `${pc(st.rate)} vs ${pc(st.base)} normal (N=${st.n} on ${st.days} ticker-days, 95% ${pc(st.ci?.[0])}–${pc(st.ci?.[1])})${st.edge ? " <b>edge</b>" : " no proven edge"}`;
+      return `<span class="${g.dir > 0 ? "up" : "down"}" title="${esc(g.label)} · ${fl} · odds of +1 ATR before −1 ATR">${g.dir > 0 ? "▲" : "▼"} ${esc(g.label)} <small>${esc(g.tf)}</small></span> <span class="muted">${fl} · ${odds}</span>`;
     });
     const lean = p.lean > 0 ? '<b class="up">lean UP</b>' : p.lean < 0 ? '<b class="down">lean DOWN</b>' : '<span class="muted">no measured lean</span>';
     return `<div class="row sig">${p.demo ? '<span class="muted">DEMO (random prices, not counted) · </span>' : ""}Patterns: ${lean}${sig.length ? " · " + sig.join(" · ") : ' <span class="muted">none on the last bars</span>'}</div>`;
@@ -1548,10 +1549,13 @@ class App {
     }).join("");
     box.innerHTML = `<div class="sthead">${esc(m.symbol)} trades ${m.day} <span class="muted">long ○ in ● out · short △▽ in ▲ out</span><button id="sessclose" class="mini" title="Close">✕</button></div>` +
       (rows ? `<table>${rows}</table>` : `<div class="muted">No trades on ${esc(m.symbol)} this session</div>`);
-    // top-right corner of the right-most chart, left of its price axis, so it covers as little as possible
-    const panels = Array.from(document.querySelectorAll<HTMLElement>(".panel")).filter((p) => !p.classList.contains("hidden"));
-    const pr = panels[panels.length - 1]?.getBoundingClientRect();
-    if (pr) { box.style.left = `${Math.max(4, pr.right - 285 - 72)}px`; box.style.top = `${pr.top + 26}px`; }
+    // over the top of the right-hand column, never a chart; it starts under the ticker, position and quote rows
+    const side = document.querySelector<HTMLElement>(".side")?.getBoundingClientRect();
+    const quote = document.querySelector<HTMLElement>("#hud .quote")?.getBoundingClientRect();
+    if (side) {
+      box.style.left = `${side.left}px`; box.style.width = `${side.width}px`;
+      box.style.top = `${quote ? quote.bottom + 2 : side.top}px`;
+    }
     box.classList.remove("hidden");
     this.setSessMarkers(tradeMarkers(m.trades || []));
     if (!this.sessTimer) this.sessTimer = window.setInterval(() => this.send("session_trades"), 4000);

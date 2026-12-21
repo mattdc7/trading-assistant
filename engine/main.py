@@ -500,7 +500,7 @@ def journal_command(engine: Engine, c: str, msg: dict) -> dict:
             return {"ok": True, "stats": None}
         from .patterns import PATTERNS
         return {"ok": True, "stats": pb.stats(force=True), "labels": {k: [v[0], v[1]] for k, v in PATTERNS.items()},
-                "demo": pb.demo, "min_n": pb.min_n}
+                "demo": pb.demo, "min_n": pb.min_n, "min_days": pb.min_days}
     if c == "journal_growth":
         start = float(engine.cfg.get("account", {}).get("virtual_start", 2000))
         return {"ok": True, "growth": J.growth(engine.store, clock, start)}

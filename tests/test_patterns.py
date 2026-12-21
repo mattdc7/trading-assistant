@@ -47,7 +47,7 @@ def test_wilson_and_bonferroni():
 def test_outcomes_and_edge_needs_samples(make_engine, monkeypatch):
     e, *_ = make_engine()
     pb = PatternBook(e.cfg, e, ":memory:")
-    ins = "INSERT INTO pattern_events (ts, day, symbol, bar_t, name, dir, flow, price, atr, spread) VALUES (?,?,?,?,?,?,?,?,?,?)"
+    ins = "INSERT INTO pattern_events (ts, day, symbol, bar_t, name, dir, flow, price, atr, spread) VALUES (?,?,?,?,?,?,?,?,?,?)"  # tf: 1m
     pb.db.execute(ins, (0, "d", "ABC", 0, "hammer", 1, 1, 5.0, 0.1, 0.01))
     bars = [B(60, 5.0, 5.05, 4.97, 5.04, 1), B(120, 5.04, 5.12, 5.0, 5.1, 1)]
     pb.resolve("ABC", bars)
@@ -60,5 +60,51 @@ def test_outcomes_and_edge_needs_samples(make_engine, monkeypatch):
     for i in range(40):
         pb.db.execute("INSERT INTO pattern_events (ts, day, symbol, bar_t, name, dir, flow, price, atr, spread, hit, resolved) "
                       "VALUES (?,?,?,?,?,?,?,?,?,?,?,1)", (100 + i, "d", "ABC", 0, "_base", 1, 0, 5.0, 0.1, 0.0, i % 2))
-    st = pb.stats(force=True)["patterns"]["hammer|"]
+    st = pb.stats(force=True)["patterns"]["hammer|1m|"]
     assert st["n"] == 20 and st["rate"] == 1.0 and not st["enough"] and not st["edge"] and st["base"] == 0.5
+    assert st["days"] == 1                                            # 20 signals, all one ticker-day
+
+
+def _zig(points, t0=0, v=1000):
+    """Bars walking straight between turning points (price, bars to get there)."""
+    out, t, px = [], t0, points[0][0]
+    for target, n in points[1:]:
+        for i in range(n):
+            nxt = px + (target - px) / (n - i)
+            out.append(B(t, px, max(px, nxt) + 0.01, min(px, nxt) - 0.01, nxt, v)); t += 60
+            px = nxt
+    return out
+
+
+def test_head_and_shoulders_breaks_the_neckline():
+    bars = flat(10, 5.0) + _zig([(5.0, 1), (5.6, 4), (5.2, 4), (6.0, 4), (5.2, 4), (5.6, 4), (5.25, 4)], t0=600)
+    bars.append(B(bars[-1].t + 60, 5.25, 5.26, 5.05, 5.08, 3000))
+    assert "head_shoulders" in detect(bars, 0.2)
+
+
+def test_abc_pullback():
+    bars = flat(10, 5.0) + _zig([(5.0, 1), (6.0, 5), (5.4, 4), (5.7, 4), (5.2, 4), (5.3, 2)], t0=600)
+    bars.append(B(bars[-1].t + 60, 5.3, 5.8, 5.29, 5.75, 3000))
+    assert "abc_bull" in detect(bars, 0.15)
+
+
+def test_rising_wedge_breaks_down():
+    bars = flat(6, 5.0) + _zig([(5.0, 1), (5.5, 4), (5.3, 4), (5.7, 4), (5.5, 4), (5.8, 4), (5.72, 2)], t0=360)
+    bars.append(B(bars[-1].t + 60, 5.72, 5.73, 5.4, 5.42, 3000))
+    names = detect(bars, 0.15)
+    assert "rising_wedge" in names or "channel_break_down" in names
+
+
+def test_live_bars_feed_all_three_timeframes(make_engine):
+    import random
+    from tests.test_journal import Clock, et_ts
+    c = Clock(et_ts(10, 0))
+    e, b, *_ = make_engine(clock=c)
+    pb = PatternBook(e.cfg, e, ":memory:")
+    rnd, px = random.Random(1), 5.0
+    for i in range(9 * 60 * 6):                            # nine hours, a print every 10 s
+        px = max(1.0, px + rnd.gauss(0, 0.01))
+        b.print_trade("ABC", f"{px:.2f}", 100, ts=et_ts(4, 0) + 10 * i)
+    tfs = {r[0] for r in pb.db.execute("SELECT DISTINCT tf FROM pattern_events WHERE name='_base'")}
+    assert tfs == {"1m", "5m", "15m"}
+    assert pb.db.execute("SELECT COUNT(*) FROM pattern_events WHERE resolved=1").fetchone()[0] > 0
