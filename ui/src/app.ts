@@ -1257,17 +1257,26 @@ class App {
 
   bookMode: "ladder" | "book" = "ladder";
   printSizes: number[] = [];
+  lastBook: [any, any[], any[]] = [null, [], []];
 
   renderBook(book: any, tape: any[], vap: any[] = []) {
     const el = document.getElementById("l2")!;
     const head = document.getElementById("l2head")!;
-    head.innerHTML = `Level 2 <button class="mini" id="l2mode" title="Switch between the price ladder and the venue list">${this.bookMode === "ladder" ? "Venue list" : "Ladder"}</button>`;
-    head.querySelector<HTMLButtonElement>("#l2mode")!.onclick = (e) => {
-      (e.target as HTMLElement).blur();
-      this.bookMode = this.bookMode === "ladder" ? "book" : "ladder";
-      try { localStorage.setItem("ta.ladder", this.bookMode === "ladder" ? "1" : "0"); } catch { /* storage off */ }
-      this.renderBook(book, tape, vap);
-    };
+    // the button is made once: rebuilding it on every book update swallowed clicks
+    let modeBtn = head.querySelector<HTMLButtonElement>("#l2mode");
+    if (!modeBtn) {
+      head.innerHTML = `Level 2 <button class="mini" id="l2mode" title="Switch between the price ladder and the venue list"></button>`;
+      modeBtn = head.querySelector<HTMLButtonElement>("#l2mode")!;
+      modeBtn.addEventListener("click", () => {
+        modeBtn!.blur();
+        this.bookMode = this.bookMode === "ladder" ? "book" : "ladder";
+        try { localStorage.setItem("ta.ladder", this.bookMode === "ladder" ? "1" : "0"); } catch { /* storage off */ }
+        this.renderBook(this.lastBook[0], this.lastBook[1], this.lastBook[2]);
+      });
+    }
+    this.lastBook = [book, tape, vap];
+    const label = this.bookMode === "ladder" ? "Venue list" : "Ladder";
+    if (modeBtn.textContent !== label) modeBtn.textContent = label;
     document.querySelector(".book")!.classList.toggle("ladder", this.bookMode === "ladder");
     const n2 = (x: number) => x.toFixed(2);
     const sz = (z: number) => (z >= 1000 ? `${(z / 100).toFixed(0)}` : `${(z / 100).toFixed(z % 100 ? 1 : 0)}`);
