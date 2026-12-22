@@ -1411,12 +1411,12 @@ class App {
     const daySel = `<select id="scanday" title="Results kept by day">${days.map((d: string) => `<option value="${d}" ${d === (this.scanDay ?? r.today) ? "selected" : ""}>${d === r.today ? "Today" : d}</option>`).join("")}</select>`;
     const head = `<div class="loghead scanhead"><span>${r.running ? "scanning…" : at ? `ran ${at} ET · ${r.rows.length} found of ${r.candidates} checked` : "not run yet"}</span>${daySel}</div>` +
       (r.error ? `<div class="scanerr" title="${esc(r.error)}">scan error: ${esc(r.error)}</div>` : "");
-    const rows = r.rows.map((x: any) => `<tr class="mrow ${x.symbol === this.symbol ? "sel" : ""}" data-sym="${esc(x.symbol)}"><td>${esc(x.symbol)}</td>` +
+    const rows = r.rows.map((x: any) => `<tr class="mrow ${x.symbol === this.symbol ? "sel" : ""}" data-sym="${esc(x.symbol)}"><td>${esc(x.symbol)}${x.delayed ? ' <span class="muted" title="15-minute delayed price">d</span>' : ""}</td>` +
       `<td>${x.last?.toFixed(2) ?? "—"}</td><td class="up">${pct(x.metric)}</td>${def.kind !== "now" ? `<td>${pct(x.pct_now)}</td>` : ""}${def.kind !== "day_high" ? `<td>${pct(x.pct_high)}</td>` : ""}` +
       `<td>${x.volume != null ? kfmt(x.volume) : "—"}</td><td>$${kfmt(x.dollar_volume || 0)}</td></tr>`).join("");
     el.innerHTML = head + (r.rows.length
       ? `<div class="scanwrap"><table><tr><th>Ticker</th><th>Last</th><th>${metricName}</th>${def.kind !== "now" ? "<th>Up now</th>" : ""}${def.kind !== "day_high" ? "<th>Max up</th>" : ""}<th>Vol</th><th>$ Vol</th></tr>${rows}</table></div>`
-      : `<div class="muted">Nothing met this scan ${this.scanDay ? "that day" : "yet today"}.</div>`);
+      : r.error ? "" : `<div class="muted">Nothing met this scan ${this.scanDay ? "that day" : "yet today"}.</div>`);
     el.querySelectorAll<HTMLElement>(".mrow").forEach((tr) => (tr.onclick = () => this.focus(tr.dataset.sym!)));
     const ds = el.querySelector<HTMLSelectElement>("#scanday")!;
     ds.onchange = () => { this.scanDay = ds.value === r.today ? null : ds.value; ds.blur(); this.refreshScan(); };

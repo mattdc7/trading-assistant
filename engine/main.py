@@ -849,6 +849,12 @@ async def run_paper(cfg, symbol: str) -> None:
                 log.exception("scanner refresh failed")
                 SCANNER.update(source="IBKR top % gainers", error=str(e)[:160])
                 await alpaca_fallback()
+            for s_, why in list(broker.data_problems.items()):
+                if s_ not in data_alerted and s_ in focused:
+                    data_alerted.add(s_)
+                    engine.alert("critical", s_, f"no real-time market data from IBKR for {s_} ({why[:60]}): no quotes, "
+                                 "so entries are blocked. Add a US stock market data subscription and share it with "
+                                 "the paper account.")
             m = engine._m(symbol)
             if m.prev_close is None and broker.prev_close(symbol):
                 m.set_prev_close(broker.prev_close(symbol))
@@ -856,6 +862,7 @@ async def run_paper(cfg, symbol: str) -> None:
             await asyncio.sleep(float(cfg.movers.scan_interval_s))
 
     focused: set = {symbol}
+    data_alerted: set = set()
 
     async def load_daily(s: str) -> None:
         try:

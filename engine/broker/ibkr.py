@@ -97,6 +97,35 @@ def spec_from_ib(symbol: str, o: IBOrder) -> OrderSpec:
                      outside_rth=bool(o.outsideRth), ref=o.orderRef or "")
 
 
+# market data refused: 354 not subscribed, 10089/10090 needs subscription, 10167/10168 delayed only, 162 history
+DATA_ERRORS = {354, 10089, 10090, 10167, 10168, 162}
+
+
+def day_row(symbol: str, daily: list, ext: list) -> dict | None:
+    """One ticker's day from IBKR bars: daily (regular hours, date-stamped) and today's 15-min bars with
+    extended hours (UTC datetimes). "Today" is the ET date of the latest extended-hours bar."""
+    if not ext and not daily:
+        return None
+    def et_day(b):
+        d = b.date
+        if isinstance(d, dt.datetime):
+            if d.tzinfo is None:
+                d = d.replace(tzinfo=dt.timezone.utc)
+            return d.astimezone(ET).date()
+        return d if isinstance(d, dt.date) else dt.date.fromisoformat(str(d)[:10])
+    today = et_day(ext[-1]) if ext else et_day(daily[-1])
+    tb = [b for b in ext if et_day(b) == today]
+    d_today = next((b for b in daily if et_day(b) == today), None)
+    before = [b for b in daily if et_day(b) < today]
+    prev_close = float(before[-1].close) if before else None
+    highs = [float(b.high) for b in tb] + ([float(d_today.high)] if d_today else [])
+    last = float(tb[-1].close) if tb else (float(d_today.close) if d_today else None)
+    vol = float(d_today.volume) if d_today and d_today.volume else (sum(float(b.volume or 0) for b in tb) or None)
+    return {"symbol": symbol, "prev_close": prev_close, "open": float(d_today.open) if d_today else None,
+            "high": max(highs) if highs else None, "last": last, "volume": vol,
+            "close_rth": float(d_today.close) if d_today else None}
+
+
 # ------------------------------------------------------------------ adapter
 class IBKRPaperAdapter(BrokerAdapter):
     def __init__(self, cfg):
@@ -116,6 +145,7 @@ class IBKRPaperAdapter(BrokerAdapter):
         self._contracts: dict[str, Stock] = {}           # qualified only (they carry IBKR's conId)
         self._waiting: dict[str, list] = {}              # requests held until the ticker is qualified
         self._unknown: set[str] = set()                  # tickers IBKR could not identify
+        self.data_problems: dict[str, str] = {}          # ticker -> IBKR market data error (no subscription etc.)
         self._account = ""
         self._seen_exec: set[str] = set()
         self._tbt: set[str] = set()
@@ -422,26 +452,54 @@ class IBKRPaperAdapter(BrokerAdapter):
         return [d.contractDetails.contract.symbol for d in data]
 
     async def day_snapshots(self, symbols: list[str]) -> list[dict]:
-        """Previous close, open, high, last and volume for each ticker from one market data snapshot.
-        [VERIFY on the account: that the high includes pre-market, and that volume is in shares, not 100s]"""
+        """Previous close, open, high, last and volume per ticker from one market data snapshot (volume in shares,
+        checked on the account 2026-12-21). Scans accept IBKR's 15-minute delayed data where the account has no
+        real-time subscription (rows are marked delayed); the live engine never uses delayed ticks (_on_tickers).
+        Missing fields are filled from historical bars when IBKR serves them."""
         cs = []
         for s in symbols:
             c = await self.qualify(s)
             if c is not None:
                 cs.append(c)
         out = []
-        for i in range(0, len(cs), 40):
-            try:
-                ts = await asyncio.wait_for(self.ib.reqTickersAsync(*cs[i:i + 40]), 30)
-            except Exception:  # noqa: BLE001 - a slow or refused batch is skipped
-                log.exception("snapshot batch failed")
-                continue
-            for t in ts:
-                f = lambda v: float(v) if v is not None and v == v and v > 0 else None  # noqa: E731
-                last = f(t.last) or f(t.close)
-                out.append({"symbol": t.contract.symbol, "prev_close": f(t.close), "open": f(t.open),
-                            "high": f(t.high), "last": last, "volume": f(t.volume)})
-        return out
+        self.ib.reqMarketDataType(3)                   # 3 = real-time where subscribed, else delayed
+        try:
+            for i in range(0, len(cs), 40):
+                try:
+                    ts = await asyncio.wait_for(self.ib.reqTickersAsync(*cs[i:i + 40]), 30)
+                except Exception:  # noqa: BLE001 - a slow or refused batch is skipped
+                    log.exception("snapshot batch failed")
+                    continue
+                for t in ts:
+                    f = lambda v: float(v) if v is not None and v == v and v > 0 else None  # noqa: E731
+                    out.append({"symbol": t.contract.symbol, "prev_close": f(t.close), "open": f(t.open),
+                                "high": f(t.high), "last": f(t.last) or f(t.close), "volume": f(t.volume),
+                                "delayed": getattr(t, "marketDataType", 1) in (3, 4)})
+        finally:
+            self.ib.reqMarketDataType(1)
+        sem = asyncio.Semaphore(6)
+
+        async def fill(r):
+            if r["last"] and r["prev_close"] and r["open"] and r["high"]:
+                return r
+            async with sem:
+                try:
+                    h = await self.day_from_history(r["symbol"])
+                except Exception:  # noqa: BLE001 - no history permission either: keep what the snapshot had
+                    return r
+            return {**r, **{k: v for k, v in (h or {}).items() if v is not None and not r.get(k)}}
+        return list(await asyncio.gather(*(fill(r) for r in out)))
+
+    async def day_from_history(self, symbol: str) -> dict | None:
+        c = await self.qualify(symbol)
+        if c is None:
+            return None
+        daily = await asyncio.wait_for(self.ib.reqHistoricalDataAsync(
+            c, endDateTime="", durationStr="5 D", barSizeSetting="1 day", whatToShow="TRADES", useRTH=True), 30)
+        ext = await asyncio.wait_for(self.ib.reqHistoricalDataAsync(
+            c, endDateTime="", durationStr="1 D", barSizeSetting="15 mins", whatToShow="TRADES", useRTH=False,
+            formatDate=2), 30)
+        return day_row(symbol, daily or [], ext or [])
 
     async def rth_close(self, symbol: str):
         """Today's 4:00 PM close (regular hours daily bar)."""
@@ -463,6 +521,8 @@ class IBKRPaperAdapter(BrokerAdapter):
 
     def _on_tickers(self, tickers) -> None:
         for t in tickers:
+            if getattr(t, "marketDataType", 1) in (3, 4):
+                continue                                   # delayed data (scan snapshots): never trade on it
             sym = t.contract.symbol
             h = getattr(t, "halted", None)                 # tick 49: 0 = trading, 1 = halted, 2 = volatility pause
             if h is not None and h == h and h >= 0:
@@ -550,6 +610,8 @@ class IBKRPaperAdapter(BrokerAdapter):
         self._emit(CommissionEvent(trade.contract.symbol, D(report.commission or 0)))
 
     def _on_error(self, req_id: int, code: int, msg: str, contract=None) -> None:
+        if code in DATA_ERRORS and contract is not None and getattr(contract, "symbol", ""):
+            self.data_problems[contract.symbol] = f"{code}: {msg[:140]}"
         if req_id in self._trades:
             # 2xxx codes are informational warnings (e.g. 2109 outside-RTH notices); don't treat as rejects
             if 2100 <= code < 2200:

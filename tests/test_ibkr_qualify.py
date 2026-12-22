@@ -66,3 +66,16 @@ def test_unknown_ticker_does_not_crash():
         assert not any(c[0] in ("mkt", "depth", "hist") for c in a.ib.calls)
         assert a.depth("ZZZZ") is None
     asyncio.run(run())
+
+
+def test_delayed_ticks_never_reach_the_engine():
+    from types import SimpleNamespace as T
+    a = make({})
+    seen = []
+    a.set_listener(seen.append)
+    t = T(contract=Stock("NVDA", "SMART", "USD"), marketDataType=3, halted=None, bid=1.0, ask=1.01, bidSize=1,
+          askSize=1, time=None, tickByTicks=[], last=1.0, lastSize=100, volume=10)
+    a._on_tickers([t])
+    assert seen == []
+    a._on_error(5, 354, "Requested market data is not subscribed.", Stock("NVDA", "SMART", "USD"))
+    assert "354" in a.data_problems["NVDA"]

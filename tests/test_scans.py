@@ -92,3 +92,37 @@ def test_changing_only_the_percent_updates_the_name(tmp_path):
     b = ScanBook(tmp_path / "scans.json", tmp_path / "scans.sqlite")
     assert b.save({"id": "nextday", "min_pct": 0.35})["name"] == "Next-day prep: closed up 35%+ from today's open"
     assert b.save({"id": "nextday", "name": "Mine", "min_pct": 0.4})["name"] == "Mine"
+
+
+def test_day_row_from_ibkr_bars_after_hours():
+    from types import SimpleNamespace as B
+
+    from engine.broker.ibkr import day_row
+    utc = dt.timezone.utc
+    daily = [B(date=dt.date(2026, 12, 18), open=1.9, high=2.1, low=1.8, close=2.0, volume=1e6),
+             B(date=dt.date(2026, 12, 21), open=2.2, high=2.6, low=2.1, close=2.4, volume=9e6)]
+    ext = [B(date=dt.datetime(2026, 12, 21, 9, 0, tzinfo=utc), open=2.1, high=2.9, low=2.1, close=2.8, volume=1e5),   # 4:00 ET pre-market spike
+           B(date=dt.datetime(2026, 12, 21, 23, 45, tzinfo=utc), open=2.3, high=2.35, low=2.2, close=2.25, volume=5e4)]
+    r = day_row("FADE", daily, ext)
+    assert r["prev_close"] == 2.0 and r["open"] == 2.2 and r["high"] == 2.9 and r["close_rth"] == 2.4 and r["last"] == 2.25
+    assert evaluate({"kind": "day_high", "min_pct": 0.30}, r)["metric"] == pytest.approx(0.45)
+    assert evaluate({"kind": "open_close", "min_pct": 0.05}, r)["metric"] == pytest.approx(2.4 / 2.2 - 1)
+
+
+def test_no_prices_is_reported_not_called_nothing_met(tmp_path):
+    class Blank(Source):
+        async def quotes(self, syms):
+            return [{"symbol": s, "prev_close": None, "open": None, "high": None, "last": None, "volume": None} for s in syms]
+    b = ScanBook(tmp_path / "scans.json", tmp_path / "scans.sqlite")
+    r = ScanRunner(b, Blank([]), Clock(), lambda: ts(18, 30))
+    asyncio.run(r.run("intraday"))
+    res = b.results(r.day(), "intraday")
+    assert res["rows"] == [] and "no market data subscription" in res["error"]
+
+
+def test_delayed_rows_are_labelled(tmp_path):
+    b = ScanBook(tmp_path / "scans.json", tmp_path / "scans.sqlite")
+    r = ScanRunner(b, Source([{**RUNNER, "delayed": True}]), Clock(), lambda: ts(12, 0))
+    asyncio.run(r.run("intraday"))
+    res = b.results(r.day(), "intraday")
+    assert res["rows"][0]["delayed"] and "delayed" in res["error"]

@@ -107,7 +107,7 @@ def evaluate(scan: dict, q: dict) -> dict | None:
     if not last or last <= 0:
         return None
     close = _num(q.get("close_rth")) or last
-    row = {"symbol": q["symbol"], "last": last, "prev_close": pc, "open": op, "high": hi, "volume": vol,
+    row = {"symbol": q["symbol"], "delayed": bool(q.get("delayed")), "last": last, "prev_close": pc, "open": op, "high": hi, "volume": vol,
            "pct_now": (last / pc - 1) if pc else None,
            "pct_high": (hi / pc - 1) if (pc and hi) else None,
            "pct_open_close": (close / op - 1) if op else None,
@@ -190,7 +190,7 @@ class ScanBook:
 
     def record(self, day: str, sid: str, rows: list[dict], ran_at: float, candidates: int, error: str | None) -> None:
         with self.db:
-            if rows or not error:                          # a failed run keeps the last good results
+            if rows or not error or not candidates:        # a run that got no prices keeps the last good results
                 self.db.execute("DELETE FROM results WHERE day=? AND scan_id=?", (day, sid))
             for r in rows:
                 self.db.execute("INSERT OR REPLACE INTO results VALUES (?,?,?,?,?)",
@@ -242,7 +242,7 @@ class ScanRunner:
             if scan["id"] in self.running:
                 continue
             self.running.add(scan["id"])
-            day, err, rows, cands = self.day(), None, [], 0
+            day, err, rows, cands, quotes = self.day(), None, [], 0, []
             try:
                 syms = set(await self.source.candidates(scan)) | set(self.recorded(day))
                 cands = len(syms)
@@ -253,10 +253,23 @@ class ScanRunner:
                         loose = evaluate({**scan, "min_pct": max(0.0, float(scan.get("min_pct") or 0) - 0.15)}, q)
                         if loose is None:
                             continue
-                        q = {**q, "close_rth": await self.source.rth_close(q["symbol"])}
+                        if not q.get("close_rth"):
+                            q = {**q, "close_rth": await self.source.rth_close(q["symbol"])}
                     r = evaluate(scan, q)
                     if r is not None:
                         rows.append(r)
+                # say why when nothing comes back, instead of a bare "nothing met this scan"
+                priced = [q for q in quotes if q.get("last") and (q.get("prev_close") or q.get("open"))]
+                if cands and len(priced) < cands / 2:
+                    err = (f"IBKR sent no prices for {cands - len(priced)} of {cands} tickers: the account has no "
+                           "market data subscription for them (results below are only the ones with prices)")
+                if rows and all(r.get("delayed") for r in rows):
+                    err = (err + " · " if err else "") + "prices are 15-minute delayed (no real-time subscription)"
+                if not rows and not cands:
+                    err = "IBKR's scanner lists came back empty" + (f" ({self.source.last_errors})" if getattr(self.source, "last_errors", "") else "")
+                elif not rows and not quotes:
+                    err = f"no price history came back for the {cands} candidates (market data permissions?)"
+                log.info("scan %s: %d candidates, %d with prices, %d passed", scan["id"], cands, len(quotes), len(rows))
             except Exception as e:  # noqa: BLE001 - a failed scan is shown, never fatal
                 log.exception("scan %s failed", scan["id"])
                 err = str(e)[:160]
@@ -288,6 +301,7 @@ class ScanRunner:
 class IBKRScanSource:
     def __init__(self, adapter, alpaca=None, rows: int = 50):
         self.adapter, self.alpaca, self.rows = adapter, alpaca, rows
+        self.last_errors = ""
 
     async def candidates(self, scan: dict) -> list[str]:
         out: set[str] = set()
@@ -303,8 +317,11 @@ class IBKRScanSource:
                 out |= set(await asyncio.to_thread(alpaca_whole_market, self.alpaca, scan))
             except Exception:  # noqa: BLE001
                 log.exception("alpaca whole-market pass failed")
+        self.last_errors = "; ".join(errors)[:200]
+        if errors:
+            log.warning("scanner lists failed: %s", self.last_errors)
         if not out and errors:
-            raise RuntimeError("; ".join(errors)[:160])
+            raise RuntimeError(self.last_errors[:160])
         return [s for s in out if s.isalpha() and len(s) <= 5]
 
     async def quotes(self, symbols: list[str]) -> list[dict]:
