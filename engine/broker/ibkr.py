@@ -113,7 +113,9 @@ class IBKRPaperAdapter(BrokerAdapter):
         self._halted: dict = {}
         self._depth: dict[str, object] = {}
         self._tickers: dict[str, object] = {}
-        self._contracts: dict[str, Stock] = {}
+        self._contracts: dict[str, Stock] = {}           # qualified only (they carry IBKR's conId)
+        self._waiting: dict[str, list] = {}              # requests held until the ticker is qualified
+        self._unknown: set[str] = set()                  # tickers IBKR could not identify
         self._account = ""
         self._seen_exec: set[str] = set()
         self._tbt: set[str] = set()
@@ -139,6 +141,9 @@ class IBKRPaperAdapter(BrokerAdapter):
         ib.pendingTickersEvent += self._on_tickers
         for t in ib.openTrades():
             self._trades[t.order.orderId] = t
+            self._remember(t.contract)
+        for p in ib.positions():
+            self._remember(p.contract)
 
     async def clock_skew_s(self) -> float:
         """SPEC §14: block trading if the PC clock is more than 1 s off (IBKR server time as reference)."""
@@ -163,37 +168,92 @@ class IBKRPaperAdapter(BrokerAdapter):
         return self.ib.isConnected()
 
     # ---------------------------------------------------------- market data
+    def _remember(self, c) -> None:
+        if c is not None and getattr(c, "conId", 0) and getattr(c, "secType", "STK") == "STK":
+            # a copy routed via SMART, whatever exchange IBKR reported (positions show the listing exchange)
+            self._contracts.setdefault(c.symbol, Stock(conId=c.conId, symbol=c.symbol, exchange="SMART",
+                                                       currency=c.currency or "USD",
+                                                       primaryExchange=getattr(c, "primaryExchange", "") or ""))
+
     def contract(self, symbol: str) -> Stock:
-        if symbol not in self._contracts:
-            self._contracts[symbol] = Stock(symbol, "SMART", "USD")
+        """The qualified contract when known. ib_async 3.x refuses market data, depth and history for a
+        contract without a conId, so requests go through qualify()/_when_ready() first."""
+        return self._contracts.get(symbol) or Stock(symbol, "SMART", "USD")
+
+    async def qualify(self, symbol: str):
+        """Look the ticker up with IBKR once and cache it; None if IBKR doesn't know it."""
+        if symbol in self._contracts:
+            return self._contracts[symbol]
+        try:
+            res = await self.ib.qualifyContractsAsync(Stock(symbol, "SMART", "USD"))
+        except Exception:  # noqa: BLE001 - an unknown ticker must not stop the app
+            log.exception("contract lookup failed for %s", symbol)
+            res = []
+        c = next((x for x in res or [] if x is not None and getattr(x, "conId", 0)), None)
+        if c is None:
+            if symbol not in self._unknown:
+                log.warning("IBKR could not identify %s: no quotes or history for it", symbol)
+            self._unknown.add(symbol)
+            return None
+        self._remember(c)
+        self._unknown.discard(symbol)
         return self._contracts[symbol]
+
+    def _when_ready(self, symbol: str, fn) -> None:
+        """Run fn(contract) now if the ticker is qualified, else after the lookup finishes."""
+        c = self._contracts.get(symbol)
+        if c is not None:
+            fn(c)
+            return
+        first = symbol not in self._waiting
+        self._waiting.setdefault(symbol, []).append(fn)
+        if first:
+            asyncio.get_running_loop().create_task(self._qualify_then_run(symbol))
+
+    async def _qualify_then_run(self, symbol: str) -> None:
+        c = await self.qualify(symbol)
+        for fn in self._waiting.pop(symbol, []):
+            if c is None:
+                continue
+            try:
+                fn(c)
+            except Exception:  # noqa: BLE001
+                log.exception("market data request failed for %s", symbol)
 
     def subscribe(self, symbol: str, tick_by_tick: bool = False) -> None:
         """Quotes and last sale. Tick-by-tick is handed out by the slot manager (set_tick_by_tick), because
         IBKR limits how many tickers can stream it at once."""
-        c = self.contract(symbol)
-        if symbol not in self._tickers:
-            self._tickers[symbol] = self.ib.reqMktData(c, genericTickList="236")   # 236 = shortable shares
-        if tick_by_tick and symbol not in self._tbt:
-            self.ib.reqTickByTickData(c, "AllLast")
-            self._tbt.add(symbol)
+        def go(c):
+            if symbol not in self._tickers:
+                self._tickers[symbol] = self.ib.reqMktData(c, genericTickList="236")   # 236 = shortable shares
+            if tick_by_tick and symbol not in self._tbt:
+                self.ib.reqTickByTickData(c, "AllLast")
+                self._tbt.add(symbol)
+        self._when_ready(symbol, go)
 
     def set_tick_by_tick(self, symbols) -> None:
         """Stream tick-by-tick trades for exactly these symbols (SPEC §9 slots). [VERIFY limit, §16 test 7]"""
         want = set(symbols)
         for s in list(self._tbt - want):
             try:
-                self.ib.cancelTickByTickData(self.contract(s), "AllLast")
+                if s in self._contracts:
+                    self.ib.cancelTickByTickData(self._contracts[s], "AllLast")
             except Exception:  # noqa: BLE001
                 log.exception("cancel tick-by-tick failed for %s", s)
             self._tbt.discard(s)
         for s in sorted(want - self._tbt):
             self.subscribe(s)
-            try:
-                self.ib.reqTickByTickData(self.contract(s), "AllLast")
-                self._tbt.add(s)
-            except Exception:  # noqa: BLE001 - over the account's limit: the ticker stays without a slot
-                log.exception("tick-by-tick request failed for %s", s)
+            self._tbt.add(s)
+
+            def go(c, s=s):
+                if s not in self._tbt:                     # slot taken away while looking it up
+                    return
+                try:
+                    self.ib.reqTickByTickData(c, "AllLast")
+                except Exception:  # noqa: BLE001 - over the account's limit: the ticker stays without a slot
+                    log.exception("tick-by-tick request failed for %s", s)
+                    self._tbt.discard(s)
+            self._when_ready(s, go)
 
     def has_tick_by_tick(self, symbol: str) -> bool:
         return symbol in self._tbt
@@ -207,16 +267,23 @@ class IBKRPaperAdapter(BrokerAdapter):
             return
         for old in list(self._depth):
             self.unsubscribe_depth(old)
-        try:
-            rows = int(self.cfg.get("data", {}).get("depth_rows", 50)) if hasattr(self, "cfg") else 50
-            self._depth[symbol] = self.ib.reqMktDepth(self.contract(symbol), numRows=rows, isSmartDepth=True)
-        except Exception:  # noqa: BLE001 - no subscription: the panel says so
-            log.exception("market depth request failed")
+        rows = int(self.cfg.get("data", {}).get("depth_rows", 50)) if hasattr(self, "cfg") else 50
+        self._depth[symbol] = None                         # reserved while the ticker is looked up
+
+        def go(c):
+            if symbol not in self._depth:                  # focus moved on meanwhile
+                return
+            try:
+                self._depth[symbol] = self.ib.reqMktDepth(c, numRows=rows, isSmartDepth=True)
+            except Exception:  # noqa: BLE001 - no subscription: the panel says so
+                log.exception("market depth request failed")
+        self._when_ready(symbol, go)
 
     def unsubscribe_depth(self, symbol: str) -> None:
         if symbol in self._depth:
             try:
-                self.ib.cancelMktDepth(self.contract(symbol), isSmartDepth=True)
+                if self._depth[symbol] is not None:
+                    self.ib.cancelMktDepth(self._contracts[symbol], isSmartDepth=True)
             except Exception:  # noqa: BLE001
                 pass
             del self._depth[symbol]
@@ -230,7 +297,10 @@ class IBKRPaperAdapter(BrokerAdapter):
         return (bids, asks) if bids or asks else None
 
     async def intraday_history(self, symbol: str) -> list:
-        bars = await self.ib.reqHistoricalDataAsync(self.contract(symbol), endDateTime="", durationStr="1 D",
+        c = await self.qualify(symbol)
+        if c is None:
+            return []
+        bars = await self.ib.reqHistoricalDataAsync(c, endDateTime="", durationStr="1 D",
                                                     barSizeSetting="1 min", whatToShow="TRADES", useRTH=False,
                                                     formatDate=2)
         today = dt.datetime.now(ET).date()
@@ -247,7 +317,10 @@ class IBKRPaperAdapter(BrokerAdapter):
         return out
 
     async def multiday_history(self, symbol: str, days: int = 5) -> list[dict]:
-        bars = await self.ib.reqHistoricalDataAsync(self.contract(symbol), endDateTime="", durationStr=f"{days + 1} D",
+        c = await self.qualify(symbol)
+        if c is None:
+            return []
+        bars = await self.ib.reqHistoricalDataAsync(c, endDateTime="", durationStr=f"{days + 1} D",
                                                     barSizeSetting="5 mins", whatToShow="TRADES", useRTH=False,
                                                     formatDate=2)
         today = dt.datetime.now(ET).date()
@@ -265,7 +338,10 @@ class IBKRPaperAdapter(BrokerAdapter):
         return out
 
     async def prev_day_1m(self, symbol: str) -> list[dict]:
-        bars = await self.ib.reqHistoricalDataAsync(self.contract(symbol), endDateTime="", durationStr="2 D",
+        c = await self.qualify(symbol)
+        if c is None:
+            return []
+        bars = await self.ib.reqHistoricalDataAsync(c, endDateTime="", durationStr="2 D",
                                                     barSizeSetting="1 min", whatToShow="TRADES", useRTH=False,
                                                     formatDate=2)
         today = dt.datetime.now(ET).date()
@@ -286,7 +362,10 @@ class IBKRPaperAdapter(BrokerAdapter):
         return [b for day, b in out if day == last]
 
     async def recent_5s(self, symbol: str) -> list:
-        bars = await self.ib.reqHistoricalDataAsync(self.contract(symbol), endDateTime="", durationStr="3600 S",
+        c = await self.qualify(symbol)
+        if c is None:
+            return []
+        bars = await self.ib.reqHistoricalDataAsync(c, endDateTime="", durationStr="3600 S",
                                                     barSizeSetting="5 secs", whatToShow="TRADES", useRTH=False,
                                                     formatDate=2)
         out = []
@@ -300,7 +379,10 @@ class IBKRPaperAdapter(BrokerAdapter):
         return out
 
     async def daily_history(self, symbol: str) -> list[dict]:
-        bars = await self.ib.reqHistoricalDataAsync(self.contract(symbol), endDateTime="", durationStr="1 Y",
+        c = await self.qualify(symbol)
+        if c is None:
+            return []
+        bars = await self.ib.reqHistoricalDataAsync(c, endDateTime="", durationStr="1 Y",
                                                     barSizeSetting="1 day", whatToShow="TRADES", useRTH=True)
         out = []
         today = dt.datetime.now(ET).date()
@@ -314,7 +396,7 @@ class IBKRPaperAdapter(BrokerAdapter):
 
     def unsubscribe(self, symbol: str) -> None:
         if symbol in self._tickers and symbol not in self._tbt:
-            self.ib.cancelMktData(self.contract(symbol))
+            self.ib.cancelMktData(self._contracts[symbol])
             del self._tickers[symbol]
 
     def prev_close(self, symbol: str):
@@ -332,6 +414,8 @@ class IBKRPaperAdapter(BrokerAdapter):
         sub = ScannerSubscription(instrument="STK", locationCode="STK.US.MAJOR", scanCode="TOP_PERC_GAIN",
                                   numberOfRows=rows)
         data = await self.ib.reqScannerDataAsync(sub)
+        for d in data:
+            self._remember(d.contractDetails.contract)    # scanner rows come already identified
         return [d.contractDetails.contract.symbol for d in data]
 
     def _on_tickers(self, tickers) -> None:
