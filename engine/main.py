@@ -247,9 +247,63 @@ def book_payload(engine, s: str) -> dict:
     return {"book": book, "tape": list(m.tape)[-40:], "vap": vap}
 
 
+def scan_command(c: str, msg: dict) -> dict:
+    """Saved scans: list, read results (any day), save, delete, run now."""
+    from .scans import FIELDS, KINDS
+    r = SCANS["runner"]
+    if r is None:
+        return {"ok": False, "error": "scanner is starting"}
+    book = r.book
+    if c == "scans":
+        return {"ok": True, "scans": book.defs, "kinds": KINDS, "fields": {k: list(v) for k, v in FIELDS.items()}}
+    sid = str(msg.get("scan_id") or "")           # "id" is the message's own id
+    if c == "scan_state":
+        day = msg.get("day")
+        if day is not None and not (isinstance(day, str) and len(day) == 10 and day[4] == "-"):
+            return {"ok": False, "error": "bad day"}
+        if book.get(sid) is None:
+            return {"ok": False, "error": "no such scan"}
+        return {"ok": True, **r.state(sid, day)}
+    if c == "scan_save":
+        s = book.save(dict(msg.get("scan") or {}))
+        r.apply_live()
+        r.start(s["id"])
+        return {"ok": True, "scan": s, "info": f"saved \"{s['name']}\"; scanning now"}
+    if c == "scan_delete":
+        book.delete(sid)
+        return {"ok": True, "info": "scan deleted"}
+    if c == "scan_run":
+        if book.get(sid) is None:
+            return {"ok": False, "error": "no such scan"}
+        r.start(sid)
+        return {"ok": True, "info": "scanning now"}
+    return {"ok": False, "error": f"unknown command {c}"}
+
+
+SCAN_CMDS = {"scans", "scan_state", "scan_save", "scan_delete", "scan_run"}
+SCANS: dict = {"runner": None}
+
+
+def start_scans(cfg, engine, source, tracker, demo: bool):
+    from .scans import ScanBook, ScanRunner
+    sc = cfg.get("scans", {})
+    book = ScanBook(sc.get("defs", "data/scans.json"), ":memory:" if demo else sc.get("db", "data/scans.sqlite"))
+
+    def recorded(day: str) -> list[str]:
+        try:
+            return [r[0] for r in tracker.store.db.execute("SELECT symbol FROM movers WHERE day=?", (day,))]
+        except Exception:  # noqa: BLE001
+            return []
+    runner = ScanRunner(book, source, engine.clock, engine.now, recorded, cfg.movers)
+    SCANS["runner"] = runner
+    return runner.loop(float(sc.get("interval_s", 300)))
+
+
 def handle_command(engine: Engine, msg: dict) -> dict:
     sym = msg.get("symbol")
     c = msg.get("cmd")
+    if c in SCAN_CMDS:
+        return scan_command(c, msg)
     if c == "level":
         price = msg.get("price")
         if price is not None and msg.get("cushion"):
@@ -415,6 +469,8 @@ async def ui_server(engine: Engine, symbols: list[str], movers=None, on_focus=No
     async with websockets.serve(handler, "127.0.0.1", WS_PORT):
         await pusher()
 
+
+from .scans import DemoScanSource, IBKRScanSource  # noqa: E402
 
 UPDATE = {"available": False}
 # what the scanner is doing, shown above the movers table: source, last good scan, rows, last error
@@ -736,7 +792,7 @@ async def run_demo(cfg, symbol: str) -> None:
                          *feeds, scan_loop(), intel_loop(cfg, engine, intel, tracker, lambda: [symbol]),
                          borrow_loop(cfg, intel, tracker),
                          ui_server(engine, [symbol], tracker), guard_loop(engine, float(cfg.guard.interval_s)),
-                         update_watch())
+                         update_watch(), start_scans(cfg, engine, DemoScanSource(engine, int(cfg.demo.seed)), tracker, True))
 
 
 async def run_paper(cfg, symbol: str) -> None:
@@ -893,7 +949,8 @@ async def run_paper(cfg, symbol: str) -> None:
     await asyncio.gather(ui_server(engine, [symbol], tracker, on_focus), guard_loop(engine, float(cfg.guard.interval_s)),
                          scan_loop(), slot_loop(), intel_loop(cfg, engine, intel, tracker, intel_symbols),
                          borrow_loop(cfg, intel, tracker),
-                         backfill_yesterday(), update_watch())
+                         backfill_yesterday(), update_watch(),
+                         start_scans(cfg, engine, IBKRScanSource(broker, intel.alpaca), tracker, False))
 
 
 def main() -> None:

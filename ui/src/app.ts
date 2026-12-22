@@ -979,7 +979,10 @@ class App {
   constructor() {
     this.connect();
     window.addEventListener("keydown", (e) => {
-      if ((e.target as HTMLElement)?.tagName === "INPUT") return;
+      // typing in a box or a list (scan criteria, scan picker) must never fire a trading hotkey
+      const tg = e.target as HTMLElement;
+      if (tg && (["INPUT", "SELECT", "TEXTAREA"].includes(tg.tagName) || tg.closest?.("#scanedit"))) return;
+      if (!document.getElementById("scanedit")!.classList.contains("hidden")) return;
       if (e.key === "Escape" && this.views.some((v) => v.tool || v.measure)) {
         for (const v of this.views) v.setTool(null);
         e.preventDefault();
@@ -1109,6 +1112,7 @@ class App {
 
   onMessage(m: any) {
     if (m.type === "init") {
+      if (!this.scanDefs.length) setTimeout(() => this.loadScans(), 0);
       const switched = m.symbol !== this.symbol;
       this.symbol = m.symbol;
       this.raw = { b5s: m.bars["5s"], b1m: m.bars["1m"], d1: m.bars["1d"] || [], m5: m.bars["5m_hist"] || [], p1m: m.bars["1m_prev"] || [], vwap: m.bars.vwap };
@@ -1334,6 +1338,135 @@ class App {
       const big = medP && z >= 10 * medP && z * p >= 10000;
       return `<div class="tp ${side}${big ? " bigprint" : ""}" ${big ? `title="large print: $${kfmt(z * p)}"` : ""}><span>${new Date(t * 1000).toLocaleTimeString("en-US", { timeZone: "America/New_York", hour12: false })}</span><span>${p.toFixed(2)}</span><span>${big ? `$${kfmt(z * p)}` : z}</span></div>`;
     }).join("");
+  }
+
+  // ------------------------------------------------------------ saved scans (trader request 2026-12-21)
+  scanDefs: any[] = [];
+  scanMeta: any = { kinds: {}, fields: {} };
+  scanSel = "";                                   // "" = live movers table
+  scanDay: string | null = null;                  // null = today
+  scanTimer: number | undefined;
+
+  async loadScans(keep?: string) {
+    const r = await this.request("scans");
+    if (!r.ok) { setTimeout(() => this.loadScans(keep), 3000); return; }
+    this.scanDefs = r.scans; this.scanMeta = { kinds: r.kinds, fields: r.fields };
+    if (keep !== undefined) this.scanSel = keep;
+    else { try { this.scanSel = localStorage.getItem("ta.scan") ?? ""; } catch { this.scanSel = ""; } }
+    if (this.scanSel && !this.scanDefs.some((d) => d.id === this.scanSel)) this.scanSel = "";
+    this.renderScanBar();
+    this.showScan();
+  }
+
+  renderScanBar() {
+    const bar = document.getElementById("scanbar")!;
+    const opts = [`<option value="">Live: movers the app is watching now</option>`]
+      .concat(this.scanDefs.map((d) => `<option value="${esc(d.id)}" ${d.id === this.scanSel ? "selected" : ""}>${esc(d.name)}</option>`));
+    bar.innerHTML = `<select id="scansel" title="Pick a saved scan">${opts.join("")}</select>` +
+      `<button class="mini" id="scancrit" title="See and change what this scan looks for">Criteria</button>` +
+      `<button class="mini" id="scanrun" title="Scan again now">Run</button>` +
+      `<button class="mini" id="scannew" title="Save a new scan">+ New</button>`;
+    const sel = bar.querySelector<HTMLSelectElement>("#scansel")!;
+    sel.onchange = () => {
+      this.scanSel = sel.value; this.scanDay = null; sel.blur();
+      try { localStorage.setItem("ta.scan", this.scanSel); } catch { /* storage off */ }
+      this.showScan();
+    };
+    bar.querySelector<HTMLButtonElement>("#scancrit")!.onclick = (e) => {
+      (e.target as HTMLElement).blur();
+      this.editScan(this.scanDefs.find((d) => d.id === this.scanSel) ?? this.scanDefs.find((d) => d.live));
+    };
+    bar.querySelector<HTMLButtonElement>("#scanrun")!.onclick = async (e) => {
+      (e.target as HTMLElement).blur();
+      const id = this.scanSel || this.scanDefs.find((d) => d.live)?.id;
+      if (!id) return;
+      const r = await this.request("scan_run", { scan_id: id });
+      this.toast(r.ok ? r.info : r.error, r.ok ? "info" : "warn");
+      if (this.scanSel) setTimeout(() => this.refreshScan(), 1500);
+    };
+    bar.querySelector<HTMLButtonElement>("#scannew")!.onclick = (e) => {
+      (e.target as HTMLElement).blur();
+      this.editScan({ name: "", kind: "open_close", min_pct: 0.2, min_price: 0, max_price: 0, min_volume: 0, min_dollar_volume: 0, after_close: true });
+    };
+  }
+
+  showScan() {
+    const live = !this.scanSel;
+    document.getElementById("movers")!.classList.toggle("hidden", !live);
+    document.getElementById("scanres")!.classList.toggle("hidden", live);
+    clearInterval(this.scanTimer);
+    if (!live) { this.refreshScan(); this.scanTimer = window.setInterval(() => this.refreshScan(), 15000); }
+  }
+
+  async refreshScan() {
+    if (!this.scanSel) return;
+    const r = await this.request("scan_state", { scan_id: this.scanSel, day: this.scanDay });
+    const el = document.getElementById("scanres")!;
+    if (!r.ok) { el.innerHTML = `<div class="muted">${esc(r.error)}</div>`; return; }
+    const def = this.scanDefs.find((d) => d.id === this.scanSel) ?? {};
+    const pct = (x: number | null | undefined) => (x == null ? "—" : `${x >= 0 ? "+" : ""}${(x * 100).toFixed(0)}%`);
+    const metricName = def.kind === "day_high" ? "Up at high" : def.kind === "open_close" ? "Open→close" : "Up now";
+    const at = r.ran_at ? new Date(r.ran_at * 1000).toLocaleTimeString("en-US", { timeZone: "America/New_York", hour: "numeric", minute: "2-digit" }) : null;
+    const days = [r.today, ...r.days.filter((d: string) => d !== r.today)];
+    const daySel = `<select id="scanday" title="Results kept by day">${days.map((d: string) => `<option value="${d}" ${d === (this.scanDay ?? r.today) ? "selected" : ""}>${d === r.today ? "Today" : d}</option>`).join("")}</select>`;
+    const head = `<div class="loghead scanhead"><span>${r.running ? "scanning…" : at ? `ran ${at} ET · ${r.rows.length} found of ${r.candidates} checked` : "not run yet"}</span>${daySel}</div>` +
+      (r.error ? `<div class="scanerr" title="${esc(r.error)}">scan error: ${esc(r.error)}</div>` : "");
+    const rows = r.rows.map((x: any) => `<tr class="mrow ${x.symbol === this.symbol ? "sel" : ""}" data-sym="${esc(x.symbol)}"><td>${esc(x.symbol)}</td>` +
+      `<td>${x.last?.toFixed(2) ?? "—"}</td><td class="up">${pct(x.metric)}</td>${def.kind !== "now" ? `<td>${pct(x.pct_now)}</td>` : ""}${def.kind !== "day_high" ? `<td>${pct(x.pct_high)}</td>` : ""}` +
+      `<td>${x.volume != null ? kfmt(x.volume) : "—"}</td><td>$${kfmt(x.dollar_volume || 0)}</td></tr>`).join("");
+    el.innerHTML = head + (r.rows.length
+      ? `<div class="scanwrap"><table><tr><th>Ticker</th><th>Last</th><th>${metricName}</th>${def.kind !== "now" ? "<th>Up now</th>" : ""}${def.kind !== "day_high" ? "<th>Max up</th>" : ""}<th>Vol</th><th>$ Vol</th></tr>${rows}</table></div>`
+      : `<div class="muted">Nothing met this scan ${this.scanDay ? "that day" : "yet today"}.</div>`);
+    el.querySelectorAll<HTMLElement>(".mrow").forEach((tr) => (tr.onclick = () => this.focus(tr.dataset.sym!)));
+    const ds = el.querySelector<HTMLSelectElement>("#scanday")!;
+    ds.onchange = () => { this.scanDay = ds.value === r.today ? null : ds.value; ds.blur(); this.refreshScan(); };
+  }
+
+  editScan(def: any) {
+    if (!def) return;
+    const box = document.getElementById("scanedit")!;
+    const f = this.scanMeta.fields as Record<string, [string, string]>;
+    const kinds = this.scanMeta.kinds as Record<string, string>;
+    const fieldRow = (k: string) => {
+      if (k === "watch_pct" && !def.live) return "";
+      const [label, t] = f[k];
+      const v = def[k];
+      if (t === "bool") return `<label class="chk"><input type="checkbox" data-k="${k}" ${v !== false ? "checked" : ""}> ${esc(label)}</label>`;
+      const shown = t === "pct" ? +((v ?? 0) * 100).toFixed(2) : (v ?? 0);
+      return `<label>${esc(label)}${t === "num" ? " <span class=\"muted\">(0 = no limit)</span>" : ""}<input type="number" step="any" min="0" data-k="${k}" data-t="${t}" value="${shown}"></label>`;
+    };
+    box.innerHTML = `<div class="se-card"><div class="se-title">${def.id ? "Scan criteria" : "New scan"}</div>` +
+      `<label>Name<input type="text" data-k="name" maxlength="90" value="${esc(def.name ?? "")}"></label>` +
+      `<label>Looks for<select data-k="kind" ${def.live ? "disabled" : ""}>${Object.entries(kinds).map(([k, v]) => `<option value="${k}" ${k === def.kind ? "selected" : ""}>${esc(v)}</option>`).join("")}</select></label>` +
+      Object.keys(f).map(fieldRow).join("") +
+      (def.live ? `<div class="muted se-note">This is the scan behind the live movers table and mover alerts: changing its % also changes when the app calls a stock a mover.</div>` : "") +
+      `<div class="muted se-note">Candidates: IBKR's top gainers, gainers since the open, hot by volume, most active, after-hours gainers and opening gaps, plus every mover the app recorded today${"" /* alpaca note added by engine when keys exist */}.</div>` +
+      `<div class="se-btns"><button id="se-save">Save and run</button>${def.id && !def.live ? `<button id="se-del" class="warnbtn">Delete</button>` : ""}<button id="se-cancel">Cancel</button></div></div>`;
+    box.classList.remove("hidden");
+    const close = () => { box.classList.add("hidden"); box.innerHTML = ""; };
+    box.querySelector<HTMLButtonElement>("#se-cancel")!.onclick = close;
+    box.querySelector<HTMLButtonElement>("#se-del")?.addEventListener("click", async () => {
+      const r = await this.request("scan_delete", { scan_id: def.id });
+      this.toast(r.ok ? r.info : r.error, r.ok ? "info" : "warn");
+      if (r.ok) { close(); this.loadScans(""); }
+    });
+    box.querySelector<HTMLButtonElement>("#se-save")!.onclick = async () => {
+      const out: any = { id: def.id };
+      box.querySelectorAll<HTMLInputElement>("[data-k]").forEach((inp) => {
+        const k = inp.dataset.k!;
+        if (inp.type === "checkbox") out[k] = inp.checked;
+        else if (inp.type === "number") out[k] = inp.dataset.t === "pct" ? Number(inp.value) / 100 : Number(inp.value);
+        else if (!(inp as any).disabled) out[k] = inp.value;
+      });
+      if (def.live) out.kind = def.kind;
+      const r = await this.request("scan_save", { scan: out });
+      if (!r.ok) { this.toast(r.error, "warn"); return; }
+      this.toast(r.info, "info");
+      close();
+      await this.loadScans(r.scan.live ? this.scanSel : r.scan.id);
+      try { localStorage.setItem("ta.scan", this.scanSel); } catch { /* storage off */ }
+      setTimeout(() => this.refreshScan(), 2500);
+    };
   }
 
   focus(sym: string) {
@@ -1672,10 +1805,12 @@ class App {
     const el = document.getElementById("movers")!;
     const pct = (x: number | null) => (x == null ? "—" : `${(x * 100).toFixed(0)}%`);
     const at = sc?.last_ok ? new Date(sc.last_ok * 1000).toLocaleTimeString("en-US", { timeZone: "America/New_York", hour12: false }) : null;
-    const head = `<div class="loghead">Scanner · movers up 15%+ · ${esc(sc?.source || "starting")}${at ? ` · scanned ${at} ET (${sc.candidates} found)` : " · no scan yet"}</div>` +
+    const lv = this.scanDefs.find((d) => d.live);
+    const watch = Math.round((lv?.watch_pct ?? 0.15) * 100);
+    const head = `<div class="loghead">Scanner · movers up ${watch}%+ · ${esc(sc?.source || "starting")}${at ? ` · scanned ${at} ET (${sc.candidates} found)` : " · no scan yet"}</div>` +
       (sc?.error ? `<div class="scanerr" title="${esc(sc.error)}">scanner error: ${esc(sc.error)}</div>` : "");
     if (!rows.length) {
-      const html = `${head}<div class="muted">No tickers up 15%+ yet. Click one here to chart it once they appear.</div>`;
+      const html = `${head}<div class="muted">No tickers up ${watch}%+ yet. Click one here to chart it once they appear.</div>`;
       if (el.dataset.html !== html) { el.dataset.html = html; el.innerHTML = html; }
       return;
     }

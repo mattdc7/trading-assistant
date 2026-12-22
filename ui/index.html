@@ -64,6 +64,25 @@
   #tickerbox { position: fixed; top: 30%; left: 50%; transform: translateX(-50%); font-size: 28px; padding: 10px 14px; width: 280px;
     background: #161b22; color: #e6edf3; border: 2px solid #2f81f7; border-radius: 8px; text-transform: uppercase; z-index: 20; }
   #movers { background: #11161c; border-radius: 6px; padding: 4px 8px; font-size: 11.5px; flex: none; overflow: hidden; border: 1px solid #2b333c; }
+  #scanbar { display: flex; gap: 4px; align-items: center; flex: none; }
+  #scanbar select { flex: 1; min-width: 0; background: #11161c; color: #e6edf3; border: 1px solid #2b333c; border-radius: 4px; font-size: 11.5px; padding: 2px; }
+  #scanres { background: #11161c; border-radius: 6px; padding: 4px 8px; font-size: 11.5px; flex: none; border: 1px solid #2b333c; }
+  #scanres .scanhead { display: flex; justify-content: space-between; align-items: center; }
+  #scanres select { background: #0d1117; color: #c9d1d9; border: 1px solid #2b333c; font-size: 11px; }
+  #scanres .scanwrap { max-height: 190px; overflow-y: auto; }
+  #scanres table { width: 100%; border-collapse: collapse; } #scanres th { text-align: left; color: #7d8590; font-weight: 500; position: sticky; top: 0; background: #11161c; }
+  #scanres td, #scanres th { padding: 1px 4px; } #scanres tr.mrow { cursor: pointer; } #scanres tr.mrow:hover { background: #1c2430; } #scanres tr.sel { background: #1f2d3d; }
+  #scanres .up { color: #26a69a; font-weight: 700; } #scanres .scanerr { color: #e3b341; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #scanedit { position: fixed; inset: 0; background: rgba(0,0,0,.55); z-index: 50; display: flex; align-items: center; justify-content: center; }
+  #scanedit .se-card { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 14px 16px; width: 440px; font-size: 13px; display: flex; flex-direction: column; gap: 7px; }
+  #scanedit .se-title { font-weight: 700; font-size: 14px; }
+  #scanedit label { display: flex; justify-content: space-between; align-items: center; gap: 10px; color: #c9d1d9; }
+  #scanedit label.chk { justify-content: flex-start; }
+  #scanedit input[type=text] { flex: 1; } #scanedit input[type=number] { width: 110px; }
+  #scanedit input, #scanedit select { background: #0d1117; color: #e6edf3; border: 1px solid #30363d; border-radius: 4px; padding: 3px 5px; }
+  #scanedit .se-note { font-size: 11.5px; } #scanedit .se-btns { display: flex; gap: 8px; justify-content: flex-end; margin-top: 4px; }
+  #scanedit button { background: #21262d; color: #e6edf3; border: 1px solid #30363d; border-radius: 4px; padding: 4px 10px; cursor: pointer; }
+  #scanedit #se-save { background: #1f6feb; border-color: #1f6feb; } #scanedit .warnbtn { color: #ff8a80; }
   #movers .scanerr { color: #e3b341; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #movers table { width: 100%; border-collapse: collapse; } #movers th { text-align: left; color: #7d8590; font-weight: 500; }
   #movers td, #movers th { padding: 1px 4px; } .tight { background: #5c1a1a; color: #ffd6d6; border-radius: 3px; padding: 0 3px; font-size: 11px; }
@@ -153,7 +172,7 @@
     <div class="panel"><div class="tabs" data-p="0"></div><div class="chart" id="chart1m"></div></div>
     <div class="panel"><div class="tabs" data-p="1"></div><div class="chart" id="chart5s"></div></div>
     <div class="book"><div class="loghead" id="l2head">Level 2</div><div id="l2"></div><div class="loghead">Time &amp; sales</div><div id="tape"></div></div>
-    <div class="side"><div id="hud">Connecting to engine…</div><div id="movers"></div>
+    <div class="side"><div id="hud">Connecting to engine…</div><div id="scanbar"></div><div id="movers"></div><div id="scanres" class="hidden"></div>
       <div id="tradesbox" class="logbox"><div class="loghead">Trades</div><div id="trades"></div></div>
       <div id="alertsbox" class="logbox"><div class="loghead">Alerts</div><div id="alerts"></div></div>
       <div id="help"></div></div>
@@ -163,5 +182,6 @@
   <div id="offscreen"></div>
   <div id="toasts"></div>
   <script src="dist/app.js"></script>
+<div id="scanedit" class="hidden"></div>
 </body>
 </html>

@@ -409,6 +409,49 @@ class IBKRPaperAdapter(BrokerAdapter):
         v = getattr(t, "last", None) if t else None
         return D(v) if v and v == v and v > 0 else None
 
+    async def scan(self, code: str, rows: int = 50, above_price=None, below_price=None) -> list[str]:
+        """One IBKR scanner list (US stocks), e.g. TOP_PERC_GAIN, HOT_BY_VOLUME, TOP_OPEN_PERC_GAIN."""
+        sub = ScannerSubscription(instrument="STK", locationCode="STK.US.MAJOR", scanCode=code, numberOfRows=rows)
+        if above_price:
+            sub.abovePrice = float(above_price)
+        if below_price:
+            sub.belowPrice = float(below_price)
+        data = await asyncio.wait_for(self.ib.reqScannerDataAsync(sub), 20)
+        for d in data:
+            self._remember(d.contractDetails.contract)
+        return [d.contractDetails.contract.symbol for d in data]
+
+    async def day_snapshots(self, symbols: list[str]) -> list[dict]:
+        """Previous close, open, high, last and volume for each ticker from one market data snapshot.
+        [VERIFY on the account: that the high includes pre-market, and that volume is in shares, not 100s]"""
+        cs = []
+        for s in symbols:
+            c = await self.qualify(s)
+            if c is not None:
+                cs.append(c)
+        out = []
+        for i in range(0, len(cs), 40):
+            try:
+                ts = await asyncio.wait_for(self.ib.reqTickersAsync(*cs[i:i + 40]), 30)
+            except Exception:  # noqa: BLE001 - a slow or refused batch is skipped
+                log.exception("snapshot batch failed")
+                continue
+            for t in ts:
+                f = lambda v: float(v) if v is not None and v == v and v > 0 else None  # noqa: E731
+                last = f(t.last) or f(t.close)
+                out.append({"symbol": t.contract.symbol, "prev_close": f(t.close), "open": f(t.open),
+                            "high": f(t.high), "last": last, "volume": f(t.volume)})
+        return out
+
+    async def rth_close(self, symbol: str):
+        """Today's 4:00 PM close (regular hours daily bar)."""
+        c = await self.qualify(symbol)
+        if c is None:
+            return None
+        bars = await self.ib.reqHistoricalDataAsync(c, endDateTime="", durationStr="1 D", barSizeSetting="1 day",
+                                                    whatToShow="TRADES", useRTH=True)
+        return float(bars[-1].close) if bars else None
+
     async def scan_top_gainers(self, rows: int = 50) -> list[str]:
         """IBKR top % gainers. [VERIFY coverage in pre-market and after-hours (SPEC §11)]"""
         sub = ScannerSubscription(instrument="STK", locationCode="STK.US.MAJOR", scanCode="TOP_PERC_GAIN",

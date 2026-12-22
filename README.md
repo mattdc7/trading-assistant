@@ -262,3 +262,13 @@ The demo's past-mover history is synthetic and marked "DEMO history" in the HUD.
 - **Volume bars**: scale on the right axis; hovering a candle shows volume, bought/sold and $ volume.
 - **$ volume boxes**: just above the volume bars when a candle's $ volume is 3× the 20 candles before it on that chart, with buy % or sell % where trade-by-trade data exists. **Large prints** in time & sales (10× the ticker's median print and $10k+) are highlighted with their $ value.
 - The $2k virtual account carries over from day to day; only the daily loss counters reset.
+
+## Saved scans (trader request 2026-12-21)
+
+The scanner panel has a picker: **Live** (the movers the app is watching now) or any saved scan.
+- **Intraday movers: up 30%+ from previous close at any time today** (high of the day vs previous close, so a stock that ran and faded still shows; this is the scan behind the live mover alerts).
+- **Next-day prep: closed up 20%+ from today's open** (after 4:00 PM ET it uses the 4:00 PM close).
+- **Criteria** shows and edits a scan (% up, price range, volume, $ volume, rerun after the close). **+ New** saves another; **Run** scans now. Results are kept by day (date picker).
+- Scans run when the app starts (so opening after hours still finds the day's movers), every 5 minutes 4:00 AM–4:00 PM ET and once at 4:05 PM ET.
+- Candidates: IBKR top % gainers, top gainers since the open, hot by volume, most active, after-hours gainers and opening gaps, plus every mover the app recorded today; with Alpaca keys, every US stock's daily bar too. Each candidate's day comes from one IBKR snapshot. [VERIFY on the account: snapshot high includes pre-market; volume units]
+- Definitions: `data/scans.json`; results: `data/scans.sqlite`.

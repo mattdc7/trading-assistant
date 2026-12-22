@@ -21,6 +21,7 @@ from typing import Callable
 log = logging.getLogger(__name__)
 
 DATA = "https://data.alpaca.markets"
+TRADING = "https://paper-api.alpaca.markets"
 
 
 def _http_get(url: str, headers: dict, timeout: float = 15.0) -> dict:
@@ -82,6 +83,32 @@ class AlpacaData:
         """[(symbol, last, pct)] from Alpaca's movers screener (fallback when the IBKR scanner fails)."""
         d = self._get("/v1beta1/screener/stocks/movers", {"top": top})
         return [(g["symbol"], float(g["price"]), float(g["percent_change"]) / 100) for g in d.get("gainers") or []]
+
+
+    def assets(self) -> list[str]:
+        """Every active, tradable US stock symbol (Alpaca's trading API; paper keys work)."""
+        if not self.enabled:
+            return []
+        d = self.fetch(f"{TRADING}/v2/assets?status=active&asset_class=us_equity",
+                       {"APCA-API-KEY-ID": self.key, "APCA-API-SECRET-KEY": self.secret})
+        rows = d if isinstance(d, list) else []
+        return [a["symbol"] for a in rows if a.get("tradable") and str(a.get("symbol", "")).isalpha()]
+
+    def daily_bars(self, symbols: list[str], days: int = 5) -> dict[str, list[dict]]:
+        """{symbol: [{o,h,l,c,v}, ...]} oldest first, SIP feed (15 minutes old on the free plan)."""
+        end = dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=16)
+        start = end - dt.timedelta(days=days + 4)
+        out: dict[str, list[dict]] = {}
+        token = None
+        while True:
+            d = self._get("/v2/stocks/bars", {"symbols": ",".join(symbols), "timeframe": "1Day", "start": start.isoformat(),
+                                              "end": end.isoformat(), "limit": 10000, "adjustment": "split",
+                                              "feed": "sip", "page_token": token})
+            for sym, bs in (d.get("bars") or {}).items():
+                out.setdefault(sym, []).extend(bs)
+            token = d.get("next_page_token")
+            if not token:
+                return out
 
 
 class AlpacaScanner:
