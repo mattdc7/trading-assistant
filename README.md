@@ -279,3 +279,13 @@ The scanner panel has a picker: **Live** (the movers the app is watching now) or
 - The W/L count now counts after costs: a trade up 21 cents that lost on commission is a loss.
 - **Shorts:** each closed short has its locate and borrow taken off its net, so they count in win rate and R. Locate is typed per ticker per day on the day sheet (IBKR sells no locates: normally $0). Borrow is estimated per night held from the fee rate logged that day (102% of price rounded up to a dollar × rate / 360) until IBKR's actual charge is typed in "Borrow Actual". A short closed the same day is taken as $0 borrow and marked unverified ("?"). The calendar's Locate fees and Borrows lines now add up the trades (no separate monthly borrow field, so nothing counts twice).
 - **Chart:** a 2.5R line (orange) alongside 1R, 2R and 3R, before and after entry.
+
+## Footprint entry signals (trader request 2026-12-25)
+
+`engine/fpsignals.py` reads the buying and selling at each price inside each closed 1/5/15-min bar and flags, at a level that matters (high/low of day, VWAP, a 20-bar break), in both directions:
+- **Absorption**: heavy ask buying in the top quarter near HOD but the bar closes in its lower half (short); mirror at the low.
+- **Stacked imbalances**: 3+ prices in a row at ~3:1 (ask at a price vs bid one below), bar closing in that direction.
+- **Delta divergence**: a new 20-bar high on under half the delta of the previous high (short); mirror at lows.
+- **Trapped traders**: a new high made with heavy buying at the top, then the next bar closes below that buying (short); mirror.
+
+Each signal is recorded with its outcome in the pattern book (same 1-ATR test, base rate, ticker-day clustering and "not enough data" until 30 signals over 10 ticker-days). On the chart (Patterns toggle) they are diamonds with a short name (Abs, Stk, Δdv, Trap), green for long and red for short, faded until there is enough data and gold-edged once measured as an edge. Hover shows the reason, a suggested stop and the track record. A marker is hidden only when the position's target is under 2.5R; otherwise it shows "no target set". Guidance only: nothing is placed or blocked. Needs real-time tick data (an IBKR market data subscription).

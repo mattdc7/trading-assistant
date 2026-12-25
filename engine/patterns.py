@@ -59,6 +59,13 @@ SHORT = {"hammer": "Ham", "shooting_star": "SS", "bull_engulf": "BE", "bear_engu
          "inv_head_shoulders": "iH&S", "head_shoulders": "H&S", "triple_bottom": "TB", "triple_top": "TT",
          "abc_bull": "ABC", "abc_bear": "ABC"}
 
+# footprint entry signals (engine/fpsignals.py), scored the same way
+from .fpsignals import FP_PATTERNS  # noqa: E402
+from .fpsignals import detect as fp_detect  # noqa: E402
+
+PATTERNS.update({k: (v[0], v[1]) for k, v in FP_PATTERNS.items()})
+SHORT.update({k: v[2] for k, v in FP_PATTERNS.items()})
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS pattern_events (id INTEGER PRIMARY KEY, ts REAL, day TEXT, symbol TEXT, bar_t INTEGER,
   name TEXT, dir INTEGER, flow INTEGER, price REAL, atr REAL, spread REAL,
@@ -398,6 +405,14 @@ class PatternBook:
                 break
         names = detect(bars, a, vprev, vnow, delta)
         day = self.engine.clock.to_et(bars[-1].t).date().isoformat()
+        extra = {}
+        try:
+            for s_ in self._fp_signals(bars, sec, m, a, vnow, day):
+                names.append(s_["name"])
+                extra[s_["name"]] = s_
+        except Exception:  # noqa: BLE001 - a footprint read must never stop the pattern book
+            import logging
+            logging.getLogger(__name__).exception("footprint signals failed for %s", sym)
         ins = ("INSERT INTO pattern_events (ts, day, symbol, bar_t, name, dir, flow, price, atr, spread, tf) "
                "VALUES (?,?,?,?,?,?,?,?,?,?,?)")
         sigs = []
@@ -405,16 +420,41 @@ class PatternBook:
             d = PATTERNS[nm][1]
             fl = flow_state(d, delta, bars[-1].v)
             self.db.execute(ins, (ts, day, sym, bars[-1].t, nm, d, fl, bars[-1].c, a, spread, tf))
-            sigs.append({"name": nm, "label": PATTERNS[nm][0], "short": SHORT[nm], "dir": d, "flow": fl, "tf": tf,
-                         "bar_t": bars[-1].t, "price": bars[-1].c})
+            sg = {"name": nm, "label": PATTERNS[nm][0], "short": SHORT[nm], "dir": d, "flow": fl, "tf": tf,
+                  "bar_t": bars[-1].t, "price": bars[-1].c}
+            if nm in extra:
+                sg.update(fp=True, reason=extra[nm]["reason"], stop=extra[nm]["stop"])
+            sigs.append(sg)
         # base rate: every 5th bar of each timeframe, both directions
         key = f"{sym}|{tf}"
         self._count[key] = self._count.get(key, 0) + 1
         if self._count[key] % 5 == 0:
             for d in (1, -1):
                 self.db.execute(ins, (ts, day, sym, bars[-1].t, "_base", d, 0, bars[-1].c, a, spread, tf))
-        keep = [s_ for s_ in self.latest.get(sym, []) if bars[-1].t - s_["bar_t"] <= 3600]
-        self.latest[sym] = (keep + sigs)[-12:]
+        old = self.latest.get(sym, [])
+        # chart patterns stay an hour; footprint signals stay for the day (up to 40)
+        pat = [s_ for s_ in old + sigs if not s_.get("fp") and bars[-1].t - s_["bar_t"] <= 3600][-12:]
+        fps = [s_ for s_ in old + sigs if s_.get("fp") and bars[-1].t - s_["bar_t"] <= 16 * 3600][-40:]
+        self.latest[sym] = sorted(pat + fps, key=lambda x: x["bar_t"])
+
+    def _fp_signals(self, bars, sec, m, a, vwap, day) -> list[dict]:
+        """The footprint of each of the last bars (minutes summed for 5/15-min), the day's high and low so far."""
+        fp = m.flow.fp
+        look = bars[-23:]
+        cells = []
+        for b in look:
+            agg: dict[float, list] = {}
+            for t in range(b.t, b.t + sec, 60):
+                for px, v in (fp.get(t) or {}).items():
+                    c = agg.setdefault(float(px), [0, 0, 0])
+                    c[0] += v[0]; c[1] += v[1]; c[2] += v[2]
+            cells.append(agg)
+        to_et = self.engine.clock.to_et
+        today = [b for b in m.bars_1m.bars[-1000:] if to_et(b.t).date().isoformat() == day and b.t <= bars[-1].t + sec]
+        hod = max(float(b.h) for b in today) if today else None
+        lod = min(float(b.l) for b in today) if today else None
+        tick = 0.01 if bars[-1].c >= 1 else 0.0001
+        return fp_detect(look, cells, a, tick, hod, lod, vwap)
 
     def resolve(self, sym: str, bars: list[B], tf: str = "1m") -> None:
         rows = self.db.execute("SELECT id, bar_t, dir, price, atr, spread FROM pattern_events "
@@ -502,5 +542,6 @@ class PatternBook:
         last_t = max((s["bar_t"] for s in sigs), default=None)
         now = [s for s in sigs if s["bar_t"] == last_t]
         lean = sum(s["dir"] for s in now if s["stats"].get("edge"))
-        return {"signals": sigs[-8:], "lean": 0 if not lean else (1 if lean > 0 else -1), "demo": self.demo,
+        fp = [s_ for s_ in sigs if s_.get("fp")]
+        return {"signals": [s_ for s_ in sigs if not s_.get("fp")][-8:], "fp_signals": fp, "lean": 0 if not lean else (1 if lean > 0 else -1), "demo": self.demo,
                 "base": st["base"], "base_n": st["base_n"], "min_n": self.min_n, "min_days": self.min_days}

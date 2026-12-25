@@ -90,6 +90,9 @@ class ChartView {
   profileOn = true;
   markers: Marker[] = [];
   patterns: any[] = [];              // recent pattern signals for this ticker (engine/patterns.py)
+  fpSigs: any[] = [];                // footprint entry signals (engine/fpsignals.py)
+  fpHits: { x: number; y: number; s: any }[] = [];
+  targetR: () => number | null = () => null;
   patOn = true;
   spikeMult = 3;
   dCache = new Map<number, number>();                     // $ volume box: this many times the 20-bar average
@@ -267,7 +270,10 @@ class ChartView {
     this.chart.subscribeCrosshairMove((param) => {
       const bar = param.time !== undefined && param.point ? (param.seriesData.get(this.candles) as Bar | undefined) : undefined;
       if (!bar || bar.high === undefined) this.tip.classList.add("hidden");
-      else { this.tip.innerHTML = this.describe(bar) + this.volText(bar.time as number); this.tip.classList.remove("hidden"); }
+      else {
+        const fp = param.point ? this.fpText(param.point.x, param.point.y) : "";
+        this.tip.innerHTML = fp + this.describe(bar) + this.volText(bar.time as number); this.tip.classList.remove("hidden");
+      }
       if (this.tool === "measure" && this.anchor && param.point) {
         const price = this.candles.coordinateToPrice(param.point.y);
         const time = this.chart.timeScale().coordinateToTime(param.point.x);
@@ -462,7 +468,7 @@ class ChartView {
     }
     o.restore();
     this.drawVolumeExtras(o, pw, ph, i0, i1, xOf, sp);
-    if (this.patOn) this.drawPatterns(o, pw);
+    if (this.patOn) { this.drawPatterns(o, pw); this.drawFpSignals(o, pw); } else this.fpHits = [];
     this.drawMarkers(o, pw);
   }
 
@@ -488,6 +494,53 @@ class ChartView {
       o.font = `${edge ? "bold " : ""}10px system-ui, sans-serif`;
       o.fillText(`${p.dir > 0 ? "▲" : "▼"}${p.short}${p.flow > 0 ? "+" : p.flow < 0 ? "−" : ""}`, x, y);
     }
+  }
+
+  /** Footprint entry signals: a diamond past the bar's high (short) or low (long) with its short name. Faded until
+   *  the signal has enough recorded examples; hidden only when a clicked target is under 2.5R. Hover for details. */
+  drawFpSignals(o: CanvasRenderingContext2D, pw: number) {
+    this.fpHits = [];
+    if (!this.fpSigs.length || this.tf === "1d") return;
+    const tr = this.targetR();
+    if (tr !== null && tr < 2.5) return;
+    o.font = "bold 10px system-ui, sans-serif"; o.textBaseline = "middle"; o.textAlign = "left";
+    const stack = new Map<number, number>();
+    for (const sg of this.fpSigs) {
+      if (sg.tf !== this.tf && !(this.tf === "5s" && sg.tf === "1m")) continue;
+      const t = sg.bar_t - (sg.bar_t % this.sec);
+      const i = this.ep.indexOf(t);
+      if (i < 0) continue;
+      const x = this.tx(this.data[i].time);
+      const bar = this.data[i];
+      const y0 = this.candles.priceToCoordinate(sg.dir > 0 ? bar.low : bar.high) as number | null;
+      if (x === null || y0 === null || x < 0 || x > pw) continue;
+      const k = stack.get(i * sg.dir) ?? 0;
+      stack.set(i * sg.dir, k + 1);
+      const y = y0 + sg.dir * (26 + 14 * k);             // past the pattern tags
+      const ok = sg.stats?.enough;
+      const col = sg.dir > 0 ? "#00e676" : "#ff1744";
+      o.globalAlpha = ok ? 1 : 0.75;
+      o.beginPath(); o.moveTo(x, y - 6); o.lineTo(x + 6, y); o.lineTo(x, y + 6); o.lineTo(x - 6, y); o.closePath();
+      o.fillStyle = col; o.fill(); o.lineWidth = 1.5; o.strokeStyle = sg.stats?.edge ? "#ffd54f" : "#0b0e11"; o.stroke();
+      o.fillStyle = col; o.fillText(sg.short, x + 8, y);
+      o.globalAlpha = 1;
+      this.fpHits.push({ x, y, s: sg });
+    }
+  }
+
+  /** Hover text for a footprint signal near the mouse, or "". */
+  fpText(px: number, py: number): string {
+    let best: any = null, bd = 11;
+    for (const h of this.fpHits) { const d = Math.hypot(h.x - px, h.y - py); if (d < bd) { bd = d; best = h.s; } }
+    if (!best) return "";
+    const st = best.stats || {};
+    const rec = st.enough
+      ? `worked ${Math.round(st.rate * 100)}% (1 ATR in its direction before 1 ATR against; base ${st.base == null ? "—" : Math.round(st.base * 100) + "%"}), ${st.n} signals over ${st.days} ticker-days${st.edge ? " · <b>measured edge</b>" : ""}`
+      : `not enough data yet (${st.n ?? 0} of 30 signals, ${st.days ?? 0} of 10 ticker-days)`;
+    const tr = this.targetR();
+    return `<div class="fptip"><b class="${best.dir > 0 ? "up" : "down"}">${best.dir > 0 ? "▲ long" : "▼ short"} · ${esc(best.label)}</b> (${best.tf})` +
+      `<div>${esc(best.reason || "")}</div><div>suggested stop <b>${Number(best.stop).toFixed(2)}</b> · ${tr === null ? "no target set" : `target ${tr.toFixed(1)}R`}</div>` +
+      `<div class="muted">${rec}. Guidance only: it never places or blocks a trade.</div></div>`;
   }
 
   /** Dollar volume of bar i: price × shares at each price where tick data exists, else typical price × volume. */
@@ -1172,6 +1225,11 @@ class App {
     if (this.panelFp[i]) v.setFootprint(true);
     v.draggable = () => this.draggableLines();
     v.describe = (bar) => this.describeCandle(bar);
+    v.targetR = () => {
+      const p = this.snap?.position;
+      if (!p || p.target == null || !p.r || !Number(p.r)) return null;
+      return Math.abs(Number(p.target) - Number(p.avg)) / Number(p.r);
+    };
     v.onTool = (msg) => { if (msg) this.toast(msg, "info"); };
     v.onDragMove = (name, price) => { for (const o of this.views) if (o !== v) o.lines.get(name)?.applyOptions({ price }); };
     v.onDragEnd = (name, price) => {
@@ -1532,6 +1590,7 @@ class App {
     const m = s.market;
     for (const v of this.views) {
       v.patterns = s.patterns?.signals || [];
+      v.fpSigs = s.patterns?.fp_signals || [];
       v.line("hod", m.hod, "#e0e0e0", "HOD", LineStyle.Dashed);
       v.line("lod", m.lod, "#e0e0e0", "LOD", LineStyle.Dashed);
       v.line("pmh", m.pm_high, "#8bc34a", "PM high", LineStyle.Dotted);
