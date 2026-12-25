@@ -105,7 +105,8 @@ def _letters(i: int) -> str:
 def day_rows(store, clock, day: str, account: str = "", live=None, cfg=None) -> list[dict]:
     """live(symbol) -> {"price", "prev_close", "close", "open_trade": {held, avg, side} | None} for today."""
     ex = [r for r in store.executions() if _day(clock, r["ts"]) == day]
-    trades = [j for j in store.journal_rows() if j.get("trade_id")]
+    trades = with_short_costs(store, clock, [j for j in store.journal_rows() if j.get("trade_id")])
+    tnotes = notes(store, "ticker")
     closed_today = {}
     for j in trades:
         if _day(clock, j["ts"]) == day:
@@ -126,6 +127,10 @@ def day_rows(store, clock, day: str, account: str = "", live=None, cfg=None) -> 
         comm = max(ZERO, comm_total - sec - taf)
         cl = closed_today.get(s, [])
         realized = sum(D(j["realized"]) for j in cl)
+        locate = sum(j["locate"] for j in cl)
+        borrow = sum(j["borrow"] for j in cl)
+        basis = "; ".join(sorted({j["borrow_basis"] for j in cl if j["borrow_basis"]}))
+        short_cost = D(str(round(locate + borrow, 4)))
         lv = live(s) if live else {}
         ot = (lv or {}).get("open_trade")
         lg = tlog.get(s, {})
@@ -146,27 +151,118 @@ def day_rows(store, clock, day: str, account: str = "", live=None, cfg=None) -> 
             "date": day, "account": account, "side": side, "symbol": s, "trades": trades_n,
             "setup": setup_for(store, day, s, lg, side), "shots": shots(day).get(s, {}),
             "bought": bq, "b_avg": g(bavg), "sold": sq, "s_avg": g(savg), "net_shares": bq - sq,
-            "current": g(price), "day_pnl": g(realized - comm_total), "overnight_pos": (ot or {}).get("held", 0),
+            "current": g(price), "day_pnl": g(realized - comm_total - short_cost), "overnight_pos": (ot or {}).get("held", 0),
             "overnight_avg": g((ot or {}).get("avg")), "prev_close": g((lv or {}).get("prev_close") or lg.get("prev_close")),
             "ecn": 0.0, "sec": g(sec), "finra": g(taf), "comm": g(comm),
             "htb": lg.get("htb"), "htb_shares": lg.get("shortable_shares"), "swing": swing,
             "realized": g(realized), "unrealized": g(unreal),
             "cost_per_share": g(comm_total / (bq + sq)) if bq + sq else None,
             "locate_pct": g(fee_rate), "close": g(lg.get("close")), "est_overnight_cost": g(over_cost),
-            "gross": g(realized), "net": g(realized - comm_total), "fees_total": g(comm_total)})
+            "locate": tnotes.get(f"{day}:{s}", {}).get("locate", ""), "locate_cost": g(locate),
+            "borrow": g(borrow), "borrow_basis": basis, "borrow_actual": tnotes.get(f"{day}:{s}", {}).get("borrow_actual", ""),
+            "gross": g(realized), "net": g(realized - comm_total - short_cost), "fees_total": g(comm_total + short_cost)})
     return out
 
 
 # ---------------------------------------------------------------------- month calendar (photo 1)
+def with_short_costs(store, clock, rows: list[dict]) -> list[dict]:
+    """Each closed trade with its short locate and borrow costs taken off (trader request 2026-12-25).
+
+    * locate: per ticker per day, typed on the day sheet (IBKR sells no locates, so normally $0), shared evenly
+      by that day's shorts in the ticker.
+    * borrow: estimated for each night a short is held (IBKR: 102% of the price rounded up to a dollar x the
+      fee rate / 360, SPEC section 13) from the fee rate logged that day; IBKR's actual charge, typed on the
+      day sheet, replaces the estimate. A short opened and closed the same day is taken as $0 but marked
+      unverified: whether IBKR charges anything for it is not confirmed.
+    Adds locate, borrow, borrow_basis, net_before_short_costs; net and net_r then include them."""
+    import datetime as _dt
+
+    from .borrow import overnight_cost
+    tn = notes(store, "ticker")
+    logs: dict[str, dict] = {}
+    out, groups = [], {}
+    for j in rows:
+        j = dict(j)
+        j["net_before_short_costs"] = j["net"]
+        j["locate"], j["borrow"], j["borrow_basis"] = 0.0, 0.0, ""
+        if j.get("side") == "short":
+            o_day, c_day = _day(clock, j.get("opened_ts") or j["ts"]), _day(clock, j["ts"])
+            nights = (_dt.date.fromisoformat(c_day) - _dt.date.fromisoformat(o_day)).days
+            if o_day not in logs:
+                logs[o_day] = ticker_log_rows(store, o_day)
+            rate = logs[o_day].get(j["symbol"], {}).get("fee_rate")
+            if nights <= 0:
+                j["borrow_basis"] = "same day: $0 assumed (whether IBKR charges is unverified)"
+            elif rate is None:
+                j["borrow_basis"] = f"{nights} night(s): no fee rate logged, enter IBKR's charge"
+            else:
+                j["borrow"] = (overnight_cost(int(j["shares"]), float(j["avg"]), float(rate)) or 0.0) * nights
+                j["borrow_basis"] = f"estimate: {nights} night(s) at {float(rate):.1f}%/yr"
+            groups.setdefault(f"{c_day}:{j['symbol']}", []).append(j)
+        out.append(j)
+    for key, js in groups.items():
+        nt = tn.get(key, {})
+        loc = _num_note(nt.get("locate"))
+        if loc:
+            for j in js:
+                j["locate"] = loc / len(js)
+        act = _num_note(nt.get("borrow_actual"))
+        if nt.get("borrow_actual") not in (None, ""):
+            est = sum(j["borrow"] for j in js)
+            for j in js:
+                j["borrow"] = act * (j["borrow"] / est if est else 1 / len(js))
+                j["borrow_basis"] = "IBKR actual"
+    for j in out:
+        net = float(j["net"]) - j["locate"] - j["borrow"]
+        j["net"] = str(round(net, 4))
+        risk = float(j.get("r") or 0) * int(j.get("shares") or 0)
+        if risk:
+            j["net_r"] = str(round(net / risk, 4))
+    return out
+
+
+def _num_note(v) -> float:
+    try:
+        return float(v) if v not in (None, "") else 0.0
+    except ValueError:
+        return 0.0
+
+
+def performance(rows: list[dict]) -> dict:
+    """Win rate after costs, average net R on winners and losers, and the break-even win rate those imply
+    (trader request 2026-12-25). A win is a trade whose net (after commissions and fees) is above zero;
+    a trade that nets exactly zero counts as neither. R is the trade's planned risk in dollars.
+    Break-even win rate = avg loss R / (avg win R + avg loss R)."""
+    nets = [float(j["net"]) for j in rows]
+    wins = sum(1 for n in nets if n > 0)
+    losses = sum(1 for n in nets if n < 0)
+    rs = [(float(j["net"]), float(j["net_r"])) for j in rows if j.get("net_r") not in (None, "")]
+    win_r = [r for n, r in rs if n > 0]
+    loss_r = [-r for n, r in rs if n < 0]
+    avg = lambda xs: sum(xs) / len(xs) if xs else None  # noqa: E731
+    aw, al = avg(win_r), avg(loss_r)
+    decided = wins + losses
+    gross = [float(j.get("realized") or 0) for j in rows]
+    g_w, g_l = sum(1 for g in gross if g > 0), sum(1 for g in gross if g < 0)
+    return {"trades": len(rows), "wins": wins, "losses": losses,
+            "win_rate": round(wins / decided, 4) if decided else None,
+            "wins_before_costs": g_w, "losses_before_costs": g_l,
+            "win_rate_before_costs": round(g_w / (g_w + g_l), 4) if g_w + g_l else None,
+            "avg_win_r": None if aw is None else round(aw, 2), "avg_loss_r": None if al is None else round(al, 2),
+            "breakeven_win_rate": round(al / (aw + al), 4) if aw and al else None,
+            "expectancy_r": None if not rs else round(avg([r for _, r in rs]), 3),
+            "trades_with_r": len(rs),
+            "same_day_shorts": sum(1 for j in rows if str(j.get("borrow_basis", "")).startswith("same day"))}
+
+
 def month(store, clock, year: int, mon: int) -> dict:
-    trades = [j for j in store.journal_rows() if j.get("trade_id")]
+    trades = with_short_costs(store, clock, [j for j in store.journal_rows() if j.get("trade_id")])
     ex = store.executions()
     days: dict[str, dict] = {}
     per_trade = []
-    for j in trades:
+    in_month = [j for j in trades if _day(clock, j["ts"]).startswith(f"{year:04d}-{mon:02d}")]
+    for j in in_month:
         d = _day(clock, j["ts"])
-        if not d.startswith(f"{year:04d}-{mon:02d}"):
-            continue
         a = days.setdefault(d, {"net": 0.0, "gross": 0.0, "symbols": set(), "shares": 0})
         net, gross = float(j["net"]), float(j["realized"])
         a["net"] += net
@@ -182,7 +278,8 @@ def month(store, clock, year: int, mon: int) -> dict:
     nt = notes(store, "month").get(f"{year:04d}-{mon:02d}", {})
     data_sw = float(nt.get("data_software") or 0)
     interest = float(nt.get("paid_interest") or 0)
-    borrows = float(nt.get("borrows") or 0)
+    borrows = sum(j["borrow"] for j in in_month)          # per short trade (estimate or IBKR actual)
+    locates = sum(j["locate"] for j in in_month)
     # calendar weeks Mon-Fri
     weeks = []
     for wk in calendar.Calendar(0).monthdatescalendar(year, mon):
@@ -196,8 +293,9 @@ def month(store, clock, year: int, mon: int) -> dict:
         if any(c["in_month"] for c in row):
             weeks.append({"days": row, "net": round(sum(c["net"] or 0 for c in row if c["in_month"]), 2),
                           "symbols": sum(c["symbols"] for c in row if c["in_month"])})
-    wins = [t for t in per_trade if t["gross"] > 0]
+    wins = [t for t in per_trade if t["gross"] > 0]          # $ and % stats below stay gross (as on the sheet)
     losses = [t for t in per_trade if t["gross"] < 0]
+    perf_m, perf_all = performance(in_month), performance(trades)
     avg = lambda xs: round(sum(xs) / len(xs), 2) if xs else None
     gross = sum(t["gross"] for t in per_trade)
     net_trades = sum(t["net"] for t in per_trade)
@@ -217,11 +315,14 @@ def month(store, clock, year: int, mon: int) -> dict:
                        "largest_pct_loss": min((t["pct"] for t in per_trade if t["pct"] is not None), default=None),
                        "largest_net_gain": max((t["net"] for t in per_trade), default=None),
                        "largest_net_loss": min((t["net"] for t in per_trade), default=None),
-                       "trades": len(per_trade), "wins": len(wins), "losses": len(losses)},
-            "costs": {"gross": round(gross, 2), "locate_fees": 0.0, "comm": round(max(0.0, comm_total - sec - taf), 2),
+                       # W/L counts after costs: a trade up 21 cents gross that lost on commission is a loss
+                       "trades": len(per_trade), "wins": perf_m["wins"], "losses": perf_m["losses"]},
+            "perf": {"month": perf_m, "all": perf_all},
+            "costs": {"gross": round(gross, 2), "locate_fees": round(locates, 2), "comm": round(max(0.0, comm_total - sec - taf), 2),
                       "borrows": round(borrows, 2), "sec": round(sec, 2), "finra": round(taf, 2),
                       "data_software": round(data_sw, 2), "rebate_ecn": 0.0, "paid_interest": round(interest, 2),
-                      "net": round(net_trades - data_sw - interest - borrows, 2)}}
+                      # trades' net already has commissions, fees, locates and borrows off
+                      "net": round(net_trades - data_sw - interest, 2)}}
 
 
 # ---------------------------------------------------------------------- ticker log (photos 3 and 4)

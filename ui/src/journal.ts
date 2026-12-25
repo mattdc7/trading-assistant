@@ -58,6 +58,29 @@ async function show(t: typeof tab) {
   return showTickers();
 }
 
+// win rate after costs, average R and break-even win rate: this month and all-time (trader request 2026-12-25)
+function perfTable(p: any): string {
+  if (!p) return "";
+  const pc = (x: any) => (x == null ? "—" : `${Math.round(Number(x) * 100)}%`);
+  const r = (x: any) => (x == null ? "—" : `${Number(x).toFixed(2)}R`);
+  const wr = (q: any) => {
+    if (q.win_rate == null) return "—";
+    const be = q.breakeven_win_rate;
+    const c = be == null ? "" : Number(q.win_rate) >= Number(be) ? "up" : "down";
+    return `<b class="${c}">${pc(q.win_rate)}</b>`;
+  };
+  const row = (l: string, f: (q: any) => string) => `<tr><td class="lbl">${l}</td><td>${f(p.month)}</td><td>${f(p.all)}</td></tr>`;
+  return `<table class="stats perf"><tr><td></td><th>month</th><th>all-time</th></tr>
+    ${row("trades", (q) => String(q.trades))}
+    ${row("win rate before costs", (q) => `${pc(q.win_rate_before_costs)} <span class="muted">(${q.wins_before_costs}/${q.losses_before_costs})</span>`)}
+    ${row("win rate after costs", (q) => `${wr(q)} <span class="muted">(${q.wins}/${q.losses})</span>`)}
+    ${row("break-even win rate", (q) => pc(q.breakeven_win_rate))}
+    ${row("avg winner (net)", (q) => r(q.avg_win_r))}
+    ${row("avg loser (net)", (q) => (q.avg_loss_r == null ? "—" : `−${Number(q.avg_loss_r).toFixed(2)}R`))}
+    ${row("avg per trade (net)", (q) => r(q.expectancy_r))}
+    ${row("same-day shorts", (q) => (q.same_day_shorts ? `${q.same_day_shorts} <span class="muted" title="borrow taken as $0: whether IBKR charges for a short closed the same day is unverified">(borrow unverified)</span>` : "0"))}</table>`;
+}
+
 // ---------------------------------------------------------------- calendar (photo 1)
 async function showMonth() {
   const r = await ask("journal_month", { year, month });
@@ -75,15 +98,16 @@ async function showMonth() {
   $("body").innerHTML = `<div class="cal"><table class="grid">${head}${rows}</table>
     <div class="blocks">
       <table class="stats">${stat("total symbols", T.symbols)}${stat("total shares", T.shares)}${stat("average day", money(T.average_day))}
-        ${stat("trades (W/L)", `${T.trades} (${T.wins}/${T.losses})`)}</table>
+        ${stat("trades (W/L after costs)", `${T.trades} (${T.wins}/${T.losses})`)}</table>
       <table class="stats">${stat("avg win", money(T.avg_win))}${stat("avg loss", money(T.avg_loss))}${stat("largest profit", money(T.largest_profit))}${stat("largest loss", money(T.largest_loss))}</table>
       <table class="stats">${stat("avg % gain", num(T.avg_pct_gain) + "%")}${stat("avg % loss", num(T.avg_pct_loss) + "%")}${stat("largest % gain", num(T.largest_pct_gain) + "%")}${stat("largest % loss", num(T.largest_pct_loss) + "%")}</table>
       <table class="stats">${stat("avg net gain", money(T.avg_net_gain))}${stat("avg net loss", money(T.avg_net_loss))}${stat("largest net gain", money(T.largest_net_gain))}${stat("largest net loss", money(T.largest_net_loss))}</table>
+      ${perfTable(m.perf)}
       <table class="stats costs">${stat("Gross P/L", `<b class="${cls(C.gross)}">${money(C.gross)}</b>`)}${stat("Locate fees", money(C.locate_fees))}${stat("Comm", money(C.comm))}
-        ${stat("Borrows", edit("borrows", C.borrows))}${stat("SEC", money(C.sec))}${stat("FINRA", money(C.finra))}
+        ${stat("Borrows", `<span title="per short trade: estimates until IBKR's actual charge is typed on the day sheet">${money(C.borrows)}</span>`)}${stat("SEC", money(C.sec))}${stat("FINRA", money(C.finra))}
         ${stat("Data/Software", edit("data_software", C.data_software))}${stat("Rebate ECN", money(C.rebate_ecn))}${stat("Paid interest", edit("paid_interest", C.paid_interest))}
         ${stat("<b>Net P/L</b>", `<b class="${cls(C.net)}">${money(C.net)}</b>`)}</table>
-    </div><p class="muted">Net P/L = trades' net (commissions and fees already off) − borrows − data/software − paid interest. SEC and FINRA are worked out from the fills; commission is IBKR's reported total minus those. Click a day to open it.</p></div>`;
+    </div><p class="muted">Win rate counts a trade as a win only if it made money after commissions, fees, locates and borrow; green when it is at or above the break-even win rate your own average winner and loser need (avg loser R ÷ (avg winner R + avg loser R)). R = the trade's planned risk. Net P/L = trades' net (commissions, fees, locates and borrows already off) − data/software − paid interest. SEC and FINRA are worked out from the fills; commission is IBKR's reported total minus those. Click a day to open it.</p></div>`;
   document.querySelectorAll<HTMLElement>("td.day").forEach((td) => td.addEventListener("click", () => { day = td.dataset.day!; show("day"); }));
   const tip = $("tip");
   document.querySelectorAll<HTMLElement>(".nsym").forEach((n) => {
@@ -110,7 +134,11 @@ const DAY_COLS: [string, string, (r: any) => string, string?][] = [
   ["Gross P&L", "realized, before costs", (r) => `<span class="${cls(r.gross)}">${money(r.gross)}</span>`, "gross"],
   ["Comm", "IBKR commission (total − SEC − FINRA)", (r) => money(r.comm), "comm"],
   ["SEC", "est.", (r) => money(r.sec), "sec"], ["FINRA", "est.", (r) => money(r.finra), "finra"],
-  ["ECN", "not split out by IBKR", (r) => money(r.ecn), "ecn"], ["Fees Total", "", (r) => money(r.fees_total), "fees_total"],
+  ["ECN", "not split out by IBKR", (r) => money(r.ecn), "ecn"],
+  ["Locate", "short locate fee for the day; type it if your broker charged one (IBKR: none)", (r) => (r.side === "short" ? costInput(r, "locate") : ""), "locate_cost"],
+  ["Borrow", "short borrow: estimated per night held until you type IBKR's actual charge", (r) => (r.side === "short" ? `<span title="${esc(r.borrow_basis || "")}">${money(r.borrow)}${String(r.borrow_basis || "").includes("unverified") ? ' <span class="muted">?</span>' : ""}</span>` : ""), "borrow"],
+  ["Borrow Actual", "IBKR's charge from the statement; replaces the estimate", (r) => (r.side === "short" ? costInput(r, "borrow_actual") : "")],
+  ["Fees Total", "commission, fees, locate and borrow", (r) => money(r.fees_total), "fees_total"],
   ["Net P&L", "gross − all costs", (r) => `<b class="${cls(r.net)}">${money(r.net)}</b>`, "net"],
   ["Unrealized", "open shares at the current price", (r) => `<span class="${cls(r.unrealized)}">${money(r.unrealized)}</span>`, "unrealized"],
   ["Cost/ Share", "all costs per share traded", (r) => num(r.cost_per_share, 4)],
@@ -126,6 +154,10 @@ function shotLinks(r: any): string {
   const keys = Object.keys(sh).sort((a, b) => Number(a) - Number(b));
   if (!keys.length) return `<span class="muted" title="saved after each trade and at 16:05 / 20:05 ET">—</span>`;
   return keys.map((k) => `<a href="#" class="shot" data-src="../${esc(sh[k])}" data-title="${esc(r.symbol)} ${esc(r.date)} ${k === "0" ? "whole day" : `trade ${k}`}">${k === "0" ? "day" : k}</a>`).join(" ");
+}
+
+function costInput(r: any, f: string): string {
+  return `<input class="note cost" data-scope="ticker" data-key="${esc(r.date)}:${esc(r.symbol)}" data-field="${f}" value="${esc(r[f] ?? "")}" placeholder="0.00">`;
 }
 
 function setupInput(r: any): string {
@@ -287,5 +319,6 @@ function wireNotes() {
     const r = await ask("journal_note", { scope: i.dataset.scope, key: i.dataset.key, field: i.dataset.field, value: i.value });
     $("status").textContent = r.ok ? "saved" : `not saved: ${r.error}`;
     if (tab === "calendar") showMonth();
+    else if (i.classList.contains("cost") && r.ok) showDay();     // locate / borrow change the day's net
   }));
 }

@@ -551,7 +551,8 @@ def journal_command(engine: Engine, c: str, msg: dict) -> dict:
         return {"ok": True, "day": day, "rows": J.ticker_log(engine.store, clock, day)}
     if c == "journal_note":
         scope, key, field = str(msg["scope"]), str(msg["key"]), str(msg["field"])
-        if scope not in ("month", "ticker") or field not in ("setup", "strategy", "data_software", "paid_interest", "borrows", "notes"):
+        if scope not in ("month", "ticker") or field not in ("setup", "strategy", "data_software", "paid_interest", "borrows", "notes",
+                                                         "locate", "borrow_actual"):
             return {"ok": False, "error": "unknown journal field"}
         J.set_note(engine.store, scope, key, field, str(msg.get("value", ""))[:500])
         return {"ok": True}

@@ -57,9 +57,13 @@ def resolve_risk_level(side: Side, q: Quote, trader_level: Decimal | None,
     return D(trader_level), False
 
 
+# 2.5R: about where costs leave a ~40% win rate at break-even on a $2 risk (trader request 2026-12-25)
+R_MULTIPLES = (1, 2, Decimal("2.5"), 3)
+
+
 def r_lines(side: Side, entry: Decimal, level: Decimal) -> dict:
     r = abs(entry - level)
-    return {f"{k}R": entry + side.sign * k * r for k in (1, 2, 3)}
+    return {f"{k}R": entry + side.sign * k * r for k in R_MULTIPLES}
 
 
 def plan_entry(*, cfg, symbol: str, side: Side, big: bool, quote: Quote | None,

@@ -1553,7 +1553,7 @@ class App {
       const keep = new Set<string>();
       if (pos) {
         v.line("avg", pos.avg, "#9e9e9e", `avg ${pos.side}`, LineStyle.Solid);
-        for (const [k, price] of Object.entries(pos.r_lines || {})) { v.line(`R:${k}`, price as number, "#4fc3f7", k, LineStyle.LargeDashed); keep.add(`R:${k}`); }
+        for (const [k, price] of Object.entries(pos.r_lines || {})) { v.line(`R:${k}`, price as number, k === "2.5R" ? "#ffb74d" : "#4fc3f7", k, LineStyle.LargeDashed); keep.add(`R:${k}`); }
         v.line("target", pos.target, "#66bb6a", `target ${fmtSize(pos.target_size)}`, LineStyle.Solid, 2);
         for (const o of s.orders) {
           if (o.role === "entry") continue;
@@ -1571,7 +1571,7 @@ class App {
         const pv = side ? s.previews?.[side] : (s.previews?.short?.auto ? s.previews.short : s.previews?.long?.auto ? s.previews.long : null);
         const pk = new Set<string>();
         if (pv && !pv.rejected) {
-          for (const [k, price] of Object.entries(pv.r_lines)) { v.line(`pre:${k}`, price as number, "#4fc3f7", `${k} (${pv.shares} sh)`, LineStyle.Dotted); pk.add(`pre:${k}`); }
+          for (const [k, price] of Object.entries(pv.r_lines)) { v.line(`pre:${k}`, price as number, k === "2.5R" ? "#ffb74d" : "#4fc3f7", `${k} (${pv.shares} sh)`, LineStyle.Dotted); pk.add(`pre:${k}`); }
           if (pv.auto) v.line("level", pv.level, "#ff5252", "auto risk level", LineStyle.Solid, 2);
         }
         v.clearLines("pre:", pk);

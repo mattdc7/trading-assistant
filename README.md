@@ -272,3 +272,10 @@ The scanner panel has a picker: **Live** (the movers the app is watching now) or
 - Scans run when the app starts (so opening after hours still finds the day's movers), every 5 minutes 4:00 AM–4:00 PM ET and once at 4:05 PM ET.
 - Candidates: IBKR top % gainers, top gainers since the open, hot by volume, most active, after-hours gainers and opening gaps, plus every mover the app recorded today; with Alpaca keys, every US stock's daily bar too. Each candidate's day comes from one IBKR snapshot. [VERIFY on the account: snapshot high includes pre-market; volume units]
 - Definitions: `data/scans.json`; results: `data/scans.sqlite`.
+
+## Win rate after costs, R stats, 2.5R line, short locate and borrow (trader request 2026-12-25)
+
+- **Journal → Calendar** has a month / all-time table: trades, win rate before costs and after costs (side by side, with W/L counts), break-even win rate (avg loser R ÷ (avg winner R + avg loser R), from your own net results), average winner and loser in R (net), average R per trade, and how many shorts were closed the same day. The after-costs win rate is green when it is at or above the break-even rate.
+- The W/L count now counts after costs: a trade up 21 cents that lost on commission is a loss.
+- **Shorts:** each closed short has its locate and borrow taken off its net, so they count in win rate and R. Locate is typed per ticker per day on the day sheet (IBKR sells no locates: normally $0). Borrow is estimated per night held from the fee rate logged that day (102% of price rounded up to a dollar × rate / 360) until IBKR's actual charge is typed in "Borrow Actual". A short closed the same day is taken as $0 borrow and marked unverified ("?"). The calendar's Locate fees and Borrows lines now add up the trades (no separate monthly borrow field, so nothing counts twice).
+- **Chart:** a 2.5R line (orange) alongside 1R, 2R and 3R, before and after entry.

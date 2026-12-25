@@ -29,7 +29,7 @@ from .sessions import Session, SessionClock
 from .halts import band_risk
 
 log = logging.getLogger(__name__)
-from .sizing import min_stop_distance, plan_entry
+from .sizing import R_MULTIPLES, min_stop_distance, plan_entry
 
 REF_PREFIX = "ta"
 
@@ -1363,7 +1363,7 @@ class Engine:
                 "open_r": f(open_r), "target": f(tr.target_price), "target_size": float(tr.target_size),
                 "exit_all": tr.exit_all, "costs": f(tr.costs), "no_auto_target": tr.no_auto_target,
                 "entry_filled": tr.entry_filled, "setup": tr.setup,
-                "r_lines": {f"{k}R": f(tr.avg + tr.side.sign * k * tr.r) for k in (1, 2, 3)} if tr.r else {},
+                "r_lines": {f"{k}R": f(tr.avg + tr.side.sign * k * tr.r) for k in R_MULTIPLES} if tr.r else {},
                 "band_risk": band_risk(tr.side, m.last if m.last is not None else tr.avg, tr.stop_price, tr.r, hb,
                                        self._gap_pct()) if tr.held else None,
             }
