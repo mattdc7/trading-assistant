@@ -403,7 +403,7 @@ def handle_command(engine: Engine, msg: dict) -> dict:
         n = engine.disarm(sym, "trader")
         return {"ok": True, "info": f"{n} disarmed"}
     if c in ("session_trades", "journal_month", "journal_day", "ticker_log", "journal_note", "thumb",
-             "journal_growth", "chart_data", "day_shot", "traded_today", "pattern_stats", "journal_whatif", "journal_timing", "journal_timing_set"):
+             "journal_growth", "chart_data", "day_shot", "traded_today", "pattern_stats", "journal_whatif", "journal_timing", "journal_timing_set", "pc_info"):
         return journal_command(engine, c, msg)
     if c == "exec_stats":
         return {"ok": True, "stats": engine.execution_stats()}
@@ -544,7 +544,7 @@ async def guard_loop(engine: Engine, interval: float) -> None:
 
 # ------------------------------------------------------------------ journal (trader request 2026-12-20)
 JOURNAL_CMDS = {"session_trades", "journal_month", "journal_day", "ticker_log", "journal_note", "exec_stats",
-                "journal_growth", "pattern_stats", "journal_whatif", "journal_timing", "journal_timing_set"}
+                "journal_growth", "pattern_stats", "journal_whatif", "journal_timing", "journal_timing_set", "pc_info"}
 
 def journal_command(engine: Engine, c: str, msg: dict) -> dict:
     import base64
@@ -593,6 +593,9 @@ def journal_command(engine: Engine, c: str, msg: dict) -> dict:
         if dtm is None:
             return {"ok": True, "timing": None, "info": "collected in Paper only (the demo has no real movers)"}
         return {"ok": True, "timing": dtm.stats()}
+    if c == "pc_info":
+        from . import pcinfo
+        return {"ok": True, "pc": pcinfo.last("data")}
     if c == "journal_timing_set":
         dtm = TIMING.get("dt")
         if dtm is None:
@@ -1018,6 +1021,8 @@ def main() -> None:
     cfg = load_config(a.config or (local if local.exists() else None))
     if a.symbol:
         a.symbol = a.symbol.strip().upper()
+    from . import pcinfo
+    pcinfo.check("data")
     if a.paper:
         cfg["broker"]["mode"] = "ibkr_paper"
     if a.demo or cfg.broker.mode == "sim":

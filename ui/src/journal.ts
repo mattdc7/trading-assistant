@@ -32,7 +32,7 @@ const cls = (x: any) => (x == null ? "" : Number(x) > 0 ? "up" : Number(x) < 0 ?
 const now = new Date();
 let year = now.getFullYear(), month = now.getMonth() + 1;
 let day = new Date(now.toLocaleString("en-US", { timeZone: "America/New_York" })).toISOString().slice(0, 10);
-let tab: "calendar" | "day" | "tickers" | "growth" | "patterns" | "whatif" | "timing" = "calendar";
+let tab: "calendar" | "day" | "tickers" | "growth" | "patterns" | "whatif" | "timing" | "pc" = "calendar";
 const pct = (x: any) => (x == null || x === "" ? "" : `${Number(x) >= 0 ? "+" : ""}${(Number(x) * 100).toFixed(1)}%`);
 
 document.querySelectorAll<HTMLButtonElement>("nav button[data-tab]").forEach((b) =>
@@ -57,6 +57,7 @@ async function show(t: typeof tab) {
   if (t === "patterns") return showPatterns();
   if (t === "whatif") return showWhatIf();
   if (t === "timing") return showTiming();
+  if (t === "pc") return showPC();
   return showTickers();
 }
 
@@ -412,4 +413,21 @@ function wireNotes() {
     if (tab === "calendar") showMonth();
     else if (i.classList.contains("cost") && r.ok) showDay();     // locate / borrow change the day's net
   }));
+}
+
+// read-only PC check, taken each time the engine starts (trader request 2026-12-26: will a backtester fit?)
+async function showPC() {
+  const r = await ask("pc_info");
+  $("title").textContent = "This PC";
+  const p = r.pc;
+  if (!p) { $("body").innerHTML = `<p class="muted">No reading yet. It is taken each time the engine starts.</p>`; return; }
+  const g = (x: any) => (x == null ? "unknown" : `${x} GB`);
+  const drives = (p.drives || []).map((d: any) =>
+    `<tr><td class="lbl">Drive ${esc(d.drive)}${d.app_here ? " (app is here)" : ""}</td><td>${d.free_gb} GB free of ${d.total_gb} GB</td></tr>`).join("");
+  $("body").innerHTML = `<p class="muted">Checked ${esc(new Date(p.checked).toLocaleString())}. Read only, saved on this PC, not sent anywhere.</p>
+    <table class="stats">
+    <tr><td class="lbl">Memory (RAM)</td><td>${g(p.ram_total_gb)} total, ${g(p.ram_free_gb)} free at start</td></tr>
+    <tr><td class="lbl">Processor</td><td>${esc(p.cpu)} (${p.cores} cores)</td></tr>
+    ${drives}
+    <tr><td class="lbl">System</td><td>${esc(p.os)}, Python ${esc(p.python)}</td></tr></table>`;
 }
