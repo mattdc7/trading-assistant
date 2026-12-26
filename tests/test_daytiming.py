@@ -41,3 +41,28 @@ def test_stats_medians_order_and_drift(tmp_path):
     assert s["high_to_low_min"]["n"] == 1 and s["low_to_high_min"]["n"] == 10   # kept apart
     assert s["drift_low_min_per_day"] > 0
     assert fmt(13 * 60 + 5) == "1:05 PM"
+
+
+def test_swings_and_drop_after_the_high():
+    from engine.daytiming import swings
+    t = lambda i: 1_800_000_000 + 60 * i  # noqa: E731
+    path = [5.0, 5.1, 5.4, 5.6, 5.5, 5.2, 5.0, 5.3, 5.8, 6.0, 5.9, 5.4, 5.1]
+    bars = [(t(i), p, p, p, p) for i, p in enumerate(path)]
+    sw = swings(bars, 0.05)
+    assert [s_[0] for s_ in sw] == [1, -1, 1, -1]
+    assert sw[0][2] == 5.0 and sw[0][4] == 5.6 and sw[1][4] == 5.0 and sw[2][4] == 6.0
+    assert sw[2][1] == t(6) and sw[2][3] == t(9)
+    day = dt.date(2026, 12, 21)
+    tm = timing(day_bars(day, "15:00", "10:30"))
+    assert tm["low_after_hod"] == 4.0 and tm["low_after_hod_t"] > tm["hod_t"]
+
+
+def test_swing_setting_is_remembered_and_recalculates(tmp_path):
+    d = DayTiming(tmp_path / "t.sqlite")
+    day = dt.date(2026, 12, 21)
+    bars = day_bars(day, "10:00", "11:30")
+    d.add(day.isoformat(), "AAA", bars, "test")
+    n5 = d.stats()["swings"]["count"]
+    assert d.set_swing_pct(0.40) == 1
+    assert d.stats()["swings"]["count"] < n5 and d.stats()["swings"]["min_pct"] == 0.40
+    assert DayTiming(tmp_path / "t.sqlite").swing_pct == 0.40      # remembered

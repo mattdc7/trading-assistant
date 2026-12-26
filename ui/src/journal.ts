@@ -302,6 +302,7 @@ async function showTiming() {
   const T = r.timing;
   if (!T) { $("body").innerHTML = `<p class="muted">${esc(r.info || r.error || "not available")}</p>`; return; }
   const d = (x: any) => (x.n ? `<b>${x.median}</b> <span class="muted">(middle half ${x.p25}–${x.p75}, n=${x.n})</span>` : "—");
+  const pc = (x: any) => (x.n ? `<b>${x.median}%</b> <span class="muted">(middle half ${x.p25}–${x.p75}%, n=${x.n})</span>` : "—");
   const m = (x: any) => (x.n ? `<b>${x.median} min</b> <span class="muted">(middle half ${x.p25}–${x.p75}, n=${x.n})</span>` : "—");
   const dr = (x: any) => (x == null ? `<span class="muted">needs 10+ dates</span>` : `${x > 0 ? "+" : ""}${x} min per trading day ${x > 0 ? "(later)" : x < 0 ? "(earlier)" : ""}`);
   const note = T.enough ? "" : `<p class="warnline">Not enough data yet: ${T.days} of ${T.min_days} mover days. These will move a lot until then.</p>`;
@@ -319,9 +320,29 @@ async function showTiming() {
       <tr><td class="lbl">high → low (high-first days)</td><td>${m(T.high_to_low_min)}</td></tr>
       <tr><td class="lbl">drift of the low's time (last 20 dates)</td><td>${dr(T.drift_low_min_per_day)}</td></tr>
       <tr><td class="lbl">drift of the high's time (last 20 dates)</td><td>${dr(T.drift_high_min_per_day)}</td></tr></table>
+    <h3>High of day → lowest point after it</h3>
+    <table class="stats">
+      <tr><td class="lbl">time from the high to that low</td><td>${m(T.hod_to_low.minutes)}</td></tr>
+      <tr><td class="lbl">drop from the high</td><td>${pc(T.hod_to_low.pct)}</td></tr>
+      <tr><td class="lbl">that low came at</td><td>${d(T.hod_to_low.time)}</td></tr></table>
+    <h3>Smaller swings</h3>
+    <p>A swing counts once price turns <input id="swingpct" type="number" min="0.5" max="50" step="0.5" value="${+(T.swings.min_pct * 100).toFixed(2)}" style="width:60px"> % from its last high or low <button id="swingset">Apply</button> <span class="muted">(remembered; recalculates every day already recorded)</span></p>
+    <table class="stats">
+      <tr><td class="lbl">swings per mover day</td><td>${m(T.swings.per_day).replace(" min", "")}</td></tr>
+      <tr><td class="lbl">low → next high: time</td><td>${m(T.swings.up_minutes)}</td></tr>
+      <tr><td class="lbl">low → next high: size</td><td>${pc(T.swings.up_pct)}</td></tr>
+      <tr><td class="lbl">high → next low: time</td><td>${m(T.swings.down_minutes)}</td></tr>
+      <tr><td class="lbl">high → next low: size</td><td>${pc(T.swings.down_pct)}</td></tr></table>
+    <table class="sheet"><tr><th>Half hour (ET)</th><th>Swing lows</th><th>Swing highs</th></tr>${T.swings.by_half_hour.map((x: any) => `<tr><td>${x.time}</td><td>${x.lows}</td><td>${x.highs}</td></tr>`).join("") || `<tr><td colspan="3" class="muted left">Nothing collected yet.</td></tr>`}</table>
     <p class="muted">Regular hours (9:30–4:00 ET) of each stock the app recorded as a mover or the intraday scan found. Known only after the day is over, so this describes past days rather than calling a low live. Movers are picked because they ran, so this is about stocks that moved, not small caps in general.</p>
     <h3>By date (median time)</h3><table class="sheet"><tr><th>Date</th><th>Movers</th><th>Low</th><th>High</th><th>Low first</th></tr>${byDate || `<tr><td colspan="5" class="muted left">Nothing collected yet.</td></tr>`}</table>
     <h3>Each mover day</h3><table class="sheet"><tr><th>Date</th><th>Symbol</th><th>Low at</th><th>High at</th><th>Order</th><th>Minutes apart</th><th>Low → high</th></tr>${rec || `<tr><td colspan="7" class="muted left">Nothing collected yet.</td></tr>`}</table></div>`;
+  $("swingset").addEventListener("click", async () => {
+    const v = Number(($("swingpct") as HTMLInputElement).value);
+    const res = await ask("journal_timing_set", { swing_pct: v / 100 });
+    $("status").textContent = res.ok ? res.info : `not changed: ${res.error}`;
+    if (res.ok) showTiming();
+  });
 }
 
 async function showPatterns() {
