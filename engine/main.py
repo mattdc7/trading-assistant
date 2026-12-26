@@ -378,7 +378,7 @@ def handle_command(engine: Engine, msg: dict) -> dict:
         n = engine.disarm(sym, "trader")
         return {"ok": True, "info": f"{n} disarmed"}
     if c in ("session_trades", "journal_month", "journal_day", "ticker_log", "journal_note", "thumb",
-             "journal_growth", "chart_data", "day_shot", "traded_today", "pattern_stats"):
+             "journal_growth", "chart_data", "day_shot", "traded_today", "pattern_stats", "journal_whatif"):
         return journal_command(engine, c, msg)
     if c == "exec_stats":
         return {"ok": True, "stats": engine.execution_stats()}
@@ -519,7 +519,7 @@ async def guard_loop(engine: Engine, interval: float) -> None:
 
 # ------------------------------------------------------------------ journal (trader request 2026-12-20)
 JOURNAL_CMDS = {"session_trades", "journal_month", "journal_day", "ticker_log", "journal_note", "exec_stats",
-                "journal_growth", "pattern_stats"}
+                "journal_growth", "pattern_stats", "journal_whatif"}
 
 def journal_command(engine: Engine, c: str, msg: dict) -> dict:
     import base64
@@ -563,6 +563,10 @@ def journal_command(engine: Engine, c: str, msg: dict) -> dict:
         from .patterns import PATTERNS
         return {"ok": True, "stats": pb.stats(force=True), "labels": {k: [v[0], v[1]] for k, v in PATTERNS.items()},
                 "demo": pb.demo, "min_n": pb.min_n, "min_days": pb.min_days}
+    if c == "journal_whatif":
+        from . import whatif as W
+        rows = J.with_short_costs(engine.store, clock, [j for j in engine.store.journal_rows() if j.get("trade_id")])
+        return {"ok": True, "whatif": W.summary(rows, engine.store.db, int(engine.cfg.get("journal", {}).get("whatif_min_trades", 20)))}
     if c == "journal_growth":
         start = float(engine.cfg.get("account", {}).get("virtual_start", 2000))
         return {"ok": True, "growth": J.growth(engine.store, clock, start)}
@@ -643,6 +647,8 @@ def build_intel(cfg, engine, tracker, *, demo: bool):
         intel.borrow.fee_model = demo_fee_model(engine)
     from .patterns import PatternBook
     # demo prices are a random walk: their pattern results live in memory only and never count
+    from .whatif import PathRecorder
+    PathRecorder(engine, engine.store.db)                # 1-min bars around each trade, for the what-if tab
     PatternBook(cfg, engine, ":memory:" if demo else str(cfg.get("patterns", {}).get("db", "data/patterns.sqlite")), demo=demo)
     return intel
 

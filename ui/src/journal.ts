@@ -32,7 +32,7 @@ const cls = (x: any) => (x == null ? "" : Number(x) > 0 ? "up" : Number(x) < 0 ?
 const now = new Date();
 let year = now.getFullYear(), month = now.getMonth() + 1;
 let day = new Date(now.toLocaleString("en-US", { timeZone: "America/New_York" })).toISOString().slice(0, 10);
-let tab: "calendar" | "day" | "tickers" | "growth" | "patterns" = "calendar";
+let tab: "calendar" | "day" | "tickers" | "growth" | "patterns" | "whatif" = "calendar";
 const pct = (x: any) => (x == null || x === "" ? "" : `${Number(x) >= 0 ? "+" : ""}${(Number(x) * 100).toFixed(1)}%`);
 
 document.querySelectorAll<HTMLButtonElement>("nav button[data-tab]").forEach((b) =>
@@ -55,6 +55,7 @@ async function show(t: typeof tab) {
   if (t === "day") return showDay();
   if (t === "growth") return showGrowth();
   if (t === "patterns") return showPatterns();
+  if (t === "whatif") return showWhatIf();
   return showTickers();
 }
 
@@ -254,6 +255,40 @@ async function showTickers() {
 }
 
 // ---------------------------------------------------------------- pattern odds, as measured
+// marked R vs R got, and what-if timing (trader request 2026-12-25)
+async function showWhatIf() {
+  const r = await ask("journal_whatif");
+  $("title").textContent = "Timing what-ifs";
+  const w = r.whatif;
+  if (!w) { $("body").innerHTML = `<p class="muted">${esc(r.error || "not available")}</p>`; return; }
+  const R = (x: any) => (x == null ? "—" : `${Number(x) >= 0 ? "+" : ""}${Number(x).toFixed(2)}R`);
+  const P = (x: any) => (x == null ? "—" : `${Math.round(Number(x) * 100)}%`);
+  const dP = (x: any) => (x == null ? "" : `<span class="${cls(x)}">${Number(x) >= 0 ? "+" : ""}${Math.round(Number(x) * 100)} pts</span>`);
+  const dR = (x: any) => (x == null ? "" : `<span class="${cls(x)}">${R(x)}</span>`);
+  const M = w.marked;
+  const note = w.enough ? "" : `<p class="warnline">Not enough data yet: ${w.trades} of ${w.min_trades} closed trades. The numbers below will move a lot until then.</p>`;
+  const group = (pre: string) => w.scenarios.filter((s: any) => s.name.startsWith(pre) && (pre !== "exit " || !s.name.startsWith("exit at")));
+  const table = (title: string, rows: any[]) => `<h3>${title}</h3><table class="sheet whatif"><tr><th>If you had…</th><th>trades</th><th>win rate</th><th>vs actual</th><th>avg R</th><th>vs actual</th><th>missed</th></tr>${
+    rows.map((s: any) => `<tr><td class="left">${esc(s.name)}</td><td>${s.trades}</td><td>${P(s.win_rate)}</td><td>${dP(s.d_win_rate)}</td><td>${R(s.avg_r)}</td><td>${dR(s.d_avg_r)}</td><td>${s.missed || ""}</td></tr>`).join("") ||
+    `<tr><td colspan="7" class="muted left">No trades with saved price data yet.</td></tr>`}</table>`;
+  const per = (w.per_trade || []).slice().reverse().map((t: any) => `<tr><td>${new Date(t.ts * 1000).toLocaleDateString("en-US", { timeZone: "America/New_York" })}</td><td><b>${esc(t.symbol)}</b></td><td>${esc(t.side || "")}</td><td>${R(t.marked_r)}</td><td><span class="${cls(t.actual_r)}">${R(t.actual_r)}</span></td><td>${R(t.best_r)}</td></tr>`).join("");
+  $("body").innerHTML = `<div class="whatifwrap">${note}
+    <table class="stats"><tr><td class="lbl">closed trades</td><td>${w.trades}</td></tr>
+      <tr><td class="lbl">actual win rate (after costs)</td><td>${P(w.actual.win_rate)}</td></tr>
+      <tr><td class="lbl">actual avg R (after costs)</td><td>${R(w.actual.avg_r)}</td></tr></table>
+    <h3>Marked R vs R you got</h3>
+    <table class="stats"><tr><td class="lbl">trades with a marked target</td><td>${M.trades}</td></tr>
+      <tr><td class="lbl">avg marked R</td><td>${R(M.avg_marked_r)}</td></tr>
+      <tr><td class="lbl">avg R you got on them</td><td>${R(M.avg_actual_r)}</td></tr>
+      <tr><td class="lbl">avg shortfall</td><td>${R(M.avg_shortfall_r)}</td></tr>
+      <tr><td class="lbl">price reached the marked target</td><td>${P(M.reached)}</td></tr></table>
+    ${table("Exits: fixed targets (same entry and stop)", w.scenarios.filter((s: any) => s.name.startsWith("exit at")))}
+    ${table("Exits: closing sooner or later (a later exit stops out if price hit the stop)", group("exit "))}
+    ${table("Entries: getting in sooner or later (same exit and stop; R and size change)", group("enter "))}
+    <p class="muted">Hindsight best, the furthest price went your way, averaged ${R(w.hindsight_best_avg_r)} after costs. That's only knowable afterwards, so it isn't a rule you could have followed. All figures are after commissions, fees, locates and borrow. The rules are applied to every trade alike, using the 1-minute bars saved around each trade.</p>
+    <h3>Per trade</h3><table class="sheet"><tr><th>Date</th><th>Symbol</th><th>Side</th><th>Marked</th><th>Got</th><th>Best (hindsight)</th></tr>${per || `<tr><td colspan="6" class="muted left">No closed trades yet.</td></tr>`}</table></div>`;
+}
+
 async function showPatterns() {
   const r = await ask("pattern_stats");
   $("title").textContent = "Pattern odds";

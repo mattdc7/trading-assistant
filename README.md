@@ -289,3 +289,8 @@ The scanner panel has a picker: **Live** (the movers the app is watching now) or
 - **Trapped traders**: a new high made with heavy buying at the top, then the next bar closes below that buying (short); mirror.
 
 Each signal is recorded with its outcome in the pattern book (same 1-ATR test, base rate, ticker-day clustering and "not enough data" until 30 signals over 10 ticker-days). On the chart (Patterns toggle) they are diamonds with a short name (Abs, Stk, Δdv, Trap), green for long and red for short, faded until there is enough data and gold-edged once measured as an edge. Hover shows the reason, a suggested stop and the track record. A marker is hidden only when the position's target is under 2.5R; otherwise it shows "no target set". Guidance only: nothing is placed or blocked. Needs real-time tick data (an IBKR market data subscription).
+
+## Marked R vs R got, and timing what-ifs (trader request 2026-12-25)
+
+- The target you click or key in a trade is saved as its **marked R**; the journal compares it with the R you actually got (after costs) and how often price reached it.
+- **Journal → Timing what-ifs** replays fixed rules on every closed trade from the 1-minute bars saved around it (30 min before entry to 60 min after exit, `trade_bars` in engine.sqlite): exits at 1R/2R/2.5R/3R; closing 1, 2, 5, 15 min sooner or later (a later exit stops out if the stop was hit); entering 1, 2, 5 min sooner or later (same stop price, so R and size change; missed trades counted). Each shows win rate and average R after costs and the change from what you actually did. Hindsight best is shown separately. "Not enough data" until 20 trades (`journal.whatif_min_trades`).

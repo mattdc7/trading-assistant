@@ -349,3 +349,11 @@ def test_overnight_entry_refused_when_not_eligible(make_engine):
     assert isinstance(e.enter("ABC", Side.LONG), Rejection)
     b.overnight_ok.add("ABC")
     assert isinstance(e.enter("ABC", Side.LONG), EntryPreview)
+
+
+def test_marked_target_goes_to_the_journal(make_engine):
+    e, b, *_ = long_7_at_368(make_engine)[:2] + (None,)
+    e.set_target("ABC", r_mult="2.5")                        # 3.68 + 2.5 x 0.28 = 4.38
+    q(b, "ABC", "3.40", "3.40", 2)                           # stopped out
+    row = e.journal[-1]
+    assert row["marked_price"] == "4.3800" and Dec(row["marked_r"]) == Dec("2.5")

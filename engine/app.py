@@ -64,6 +64,7 @@ class Trade:
     exit_qty: int = 0
     exit_value: Decimal = ZERO          # sum of exit price x shares, for the average exit price
     no_auto_target: bool = False        # trader turned the automatic 5R exit off for this trade
+    marked_price: Decimal | None = None  # the target the trader clicked or keyed (not the automatic 5R)
     setup: str = ""                     # journal setup tag: long, back-side short, front-side short, + conditional
     entry_cap: Decimal | None = None    # the entry order's limit (cap)
     entry_mid: Decimal | None = None    # quote midpoint when the entry was sent (slippage reference)
@@ -83,7 +84,7 @@ class Trade:
     @classmethod
     def from_json(cls, d: dict) -> "Trade":
         dec = {"risk_level", "stop_price", "avg", "r", "realized", "target_r", "target_price", "target_size",
-               "costs", "exit_value", "entry_cap", "entry_mid", "mfe", "mae", "slip_entry", "slip_exit"}
+               "costs", "exit_value", "entry_cap", "entry_mid", "mfe", "mae", "slip_entry", "slip_exit", "marked_price"}
         kw = {k: (D(v) if k in dec and v is not None else v) for k, v in d.items()}
         kw["side"] = Side(kw["side"])
         known = set(cls.__dataclass_fields__)
@@ -1003,6 +1004,7 @@ class Engine:
         elif price is not None:
             tr.target_r = None
             tr.target_price = D(price)
+        tr.marked_price = tr.target_price                # the journal compares this with the R actually got
         self._notify(sym)
 
     def cycle_target_size(self, sym: str) -> Decimal:
@@ -1393,7 +1395,9 @@ def journal_extra(tr: Trade, exit_avg, net: Decimal) -> dict:
     slip_mid = None if tr.entry_mid is None or not shares else tr.side.sign * (tr.avg - tr.entry_mid)
     label = "scratch" if r_mult is None or abs(r_mult) < Decimal("0.1") else ("win" if r_mult > 0 else "loss")
     f = lambda x: None if x is None else str(round(x, 4))
+    marked_r = (tr.side.sign * (tr.marked_price - tr.avg) / tr.r) if tr.marked_price is not None and tr.r else None
     return {"trade_id": tr.trade_id, "setup": tr.setup, "opened_ts": tr.opened_ts, "big": tr.big,
+            "marked_r": f(marked_r), "marked_price": f(tr.marked_price),
             "stop_moves": tr.stop_moves, "final_stop": str(tr.stop_price),
             "entry_cap": f(tr.entry_cap), "entry_mid": f(tr.entry_mid), "slippage_vs_mid": f(slip_mid),
             "r_multiple": f(r_mult), "mfe_r": f(tr.mfe / tr.r) if tr.r else None,
