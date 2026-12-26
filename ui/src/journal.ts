@@ -32,7 +32,7 @@ const cls = (x: any) => (x == null ? "" : Number(x) > 0 ? "up" : Number(x) < 0 ?
 const now = new Date();
 let year = now.getFullYear(), month = now.getMonth() + 1;
 let day = new Date(now.toLocaleString("en-US", { timeZone: "America/New_York" })).toISOString().slice(0, 10);
-let tab: "calendar" | "day" | "tickers" | "growth" | "patterns" | "whatif" = "calendar";
+let tab: "calendar" | "day" | "tickers" | "growth" | "patterns" | "whatif" | "timing" = "calendar";
 const pct = (x: any) => (x == null || x === "" ? "" : `${Number(x) >= 0 ? "+" : ""}${(Number(x) * 100).toFixed(1)}%`);
 
 document.querySelectorAll<HTMLButtonElement>("nav button[data-tab]").forEach((b) =>
@@ -56,6 +56,7 @@ async function show(t: typeof tab) {
   if (t === "growth") return showGrowth();
   if (t === "patterns") return showPatterns();
   if (t === "whatif") return showWhatIf();
+  if (t === "timing") return showTiming();
   return showTickers();
 }
 
@@ -271,7 +272,7 @@ async function showWhatIf() {
   const table = (title: string, rows: any[]) => `<h3>${title}</h3><table class="sheet whatif"><tr><th>If you had…</th><th>trades</th><th>win rate</th><th>vs actual</th><th>avg R</th><th>vs actual</th><th>missed</th></tr>${
     rows.map((s: any) => `<tr><td class="left">${esc(s.name)}</td><td>${s.trades}</td><td>${P(s.win_rate)}</td><td>${dP(s.d_win_rate)}</td><td>${R(s.avg_r)}</td><td>${dR(s.d_avg_r)}</td><td>${s.missed || ""}</td></tr>`).join("") ||
     `<tr><td colspan="7" class="muted left">No trades with saved price data yet.</td></tr>`}</table>`;
-  const per = (w.per_trade || []).slice().reverse().map((t: any) => `<tr><td>${new Date(t.ts * 1000).toLocaleDateString("en-US", { timeZone: "America/New_York" })}</td><td><b>${esc(t.symbol)}</b></td><td>${esc(t.side || "")}</td><td>${R(t.marked_r)}</td><td><span class="${cls(t.actual_r)}">${R(t.actual_r)}</span></td><td>${R(t.best_r)}</td></tr>`).join("");
+  const per = (w.per_trade || []).slice().reverse().map((t: any) => `<tr><td>${new Date(t.ts * 1000).toLocaleDateString("en-US", { timeZone: "America/New_York" })}</td><td><b>${esc(t.symbol)}</b></td><td>${esc(t.side || "")}</td><td>${R(t.marked_r)}</td><td><span class="${cls(t.actual_r)}">${R(t.actual_r)}</span></td><td>${R(t.best_before_r)}${t.gave_back_r > 0.05 ? ` <span class="down">(gave back ${Number(t.gave_back_r).toFixed(2)}R)</span>` : ""}</td><td>${R(t.best_after_r)}${t.left_r > 0.05 ? ` <span class="muted">(left ${Number(t.left_r).toFixed(2)}R)</span>` : ""}</td></tr>`).join("");
   $("body").innerHTML = `<div class="whatifwrap">${note}
     <table class="stats"><tr><td class="lbl">closed trades</td><td>${w.trades}</td></tr>
       <tr><td class="lbl">actual win rate (after costs)</td><td>${P(w.actual.win_rate)}</td></tr>
@@ -282,11 +283,45 @@ async function showWhatIf() {
       <tr><td class="lbl">avg R you got on them</td><td>${R(M.avg_actual_r)}</td></tr>
       <tr><td class="lbl">avg shortfall</td><td>${R(M.avg_shortfall_r)}</td></tr>
       <tr><td class="lbl">price reached the marked target</td><td>${P(M.reached)}</td></tr></table>
+    <h3>Your exits: better price before or after?</h3>
+    <table class="stats"><tr><td class="lbl">avg profit given back (best before exit − what you got)</td><td>${R(w.gave_back_avg_r)}</td></tr>
+      <tr><td class="lbl">avg left on the table (best in the hour after, before the stop)</td><td>${R(w.left_avg_r)}</td></tr>
+      <tr><td class="lbl">trades where the better price came before your exit</td><td>${w.better_before ?? 0}</td></tr>
+      <tr><td class="lbl">trades where it came after your exit</td><td>${w.better_after ?? 0}</td></tr></table>
     ${table("Exits: fixed targets (same entry and stop)", w.scenarios.filter((s: any) => s.name.startsWith("exit at")))}
     ${table("Exits: closing sooner or later (a later exit stops out if price hit the stop)", group("exit "))}
     ${table("Entries: getting in sooner or later (same exit and stop; R and size change)", group("enter "))}
     <p class="muted">Hindsight best, the furthest price went your way, averaged ${R(w.hindsight_best_avg_r)} after costs. That's only knowable afterwards, so it isn't a rule you could have followed. All figures are after commissions, fees, locates and borrow. The rules are applied to every trade alike, using the 1-minute bars saved around each trade.</p>
-    <h3>Per trade</h3><table class="sheet"><tr><th>Date</th><th>Symbol</th><th>Side</th><th>Marked</th><th>Got</th><th>Best (hindsight)</th></tr>${per || `<tr><td colspan="6" class="muted left">No closed trades yet.</td></tr>`}</table></div>`;
+    <h3>Per trade</h3><table class="sheet"><tr><th>Date</th><th>Symbol</th><th>Side</th><th>Marked</th><th>Got</th><th>Best before your exit</th><th>Best in the hour after</th></tr>${per || `<tr><td colspan="7" class="muted left">No closed trades yet.</td></tr>`}</table></div>`;
+}
+
+// when movers make their low and high of day (trader request 2026-12-26)
+async function showTiming() {
+  const r = await ask("journal_timing");
+  $("title").textContent = "Mover low/high times (ET)";
+  const T = r.timing;
+  if (!T) { $("body").innerHTML = `<p class="muted">${esc(r.info || r.error || "not available")}</p>`; return; }
+  const d = (x: any) => (x.n ? `<b>${x.median}</b> <span class="muted">(middle half ${x.p25}–${x.p75}, n=${x.n})</span>` : "—");
+  const m = (x: any) => (x.n ? `<b>${x.median} min</b> <span class="muted">(middle half ${x.p25}–${x.p75}, n=${x.n})</span>` : "—");
+  const dr = (x: any) => (x == null ? `<span class="muted">needs 10+ dates</span>` : `${x > 0 ? "+" : ""}${x} min per trading day ${x > 0 ? "(later)" : x < 0 ? "(earlier)" : ""}`);
+  const note = T.enough ? "" : `<p class="warnline">Not enough data yet: ${T.days} of ${T.min_days} mover days. These will move a lot until then.</p>`;
+  const byDate = T.by_date.slice().reverse().map((x: any) => `<tr><td>${x.day}</td><td>${x.n}</td><td>${x.low ?? ""}</td><td>${x.high ?? ""}</td><td>${x.low_first}/${x.n}</td></tr>`).join("");
+  const rec = T.recent.slice().reverse().map((x: any) => `<tr><td>${x.day}</td><td><b>${esc(x.symbol)}</b></td><td>${x.low}</td><td>${x.high}</td><td>${x.low_first ? "low first" : "high first"}</td><td>${x.minutes}</td><td>${x.pct_up_low_to_high == null ? "" : `${(x.pct_up_low_to_high * 100).toFixed(0)}%`}</td></tr>`).join("");
+  $("body").innerHTML = `<div class="whatifwrap">${note}
+    <table class="stats">
+      <tr><td class="lbl">mover days recorded</td><td>${T.days} over ${T.dates} dates</td></tr>
+      <tr><td class="lbl">low of day, time</td><td>${d(T.low_time)}</td></tr>
+      <tr><td class="lbl">high of day, time</td><td>${d(T.high_time)}</td></tr>
+      <tr><td class="lbl">low came before the high</td><td>${T.low_first_share == null ? "—" : `${Math.round(T.low_first_share * 100)}% of days`}</td></tr>
+      <tr><td class="lbl">on low-first days: low at</td><td>${d(T.low_first_low_time)}</td></tr>
+      <tr><td class="lbl">on low-first days: high at</td><td>${d(T.low_first_high_time)}</td></tr>
+      <tr><td class="lbl">low → high (low-first days)</td><td>${m(T.low_to_high_min)}</td></tr>
+      <tr><td class="lbl">high → low (high-first days)</td><td>${m(T.high_to_low_min)}</td></tr>
+      <tr><td class="lbl">drift of the low's time (last 20 dates)</td><td>${dr(T.drift_low_min_per_day)}</td></tr>
+      <tr><td class="lbl">drift of the high's time (last 20 dates)</td><td>${dr(T.drift_high_min_per_day)}</td></tr></table>
+    <p class="muted">Regular hours (9:30–4:00 ET) of each stock the app recorded as a mover or the intraday scan found. Known only after the day is over, so this describes past days rather than calling a low live. Movers are picked because they ran, so this is about stocks that moved, not small caps in general.</p>
+    <h3>By date (median time)</h3><table class="sheet"><tr><th>Date</th><th>Movers</th><th>Low</th><th>High</th><th>Low first</th></tr>${byDate || `<tr><td colspan="5" class="muted left">Nothing collected yet.</td></tr>`}</table>
+    <h3>Each mover day</h3><table class="sheet"><tr><th>Date</th><th>Symbol</th><th>Low at</th><th>High at</th><th>Order</th><th>Minutes apart</th><th>Low → high</th></tr>${rec || `<tr><td colspan="7" class="muted left">Nothing collected yet.</td></tr>`}</table></div>`;
 }
 
 async function showPatterns() {

@@ -47,3 +47,12 @@ def test_summary_marked_vs_actual_and_costs():
     cost_r = (2.00 - 1.30) / 2.0                                  # 0.35R of costs come off every scenario
     at2 = next(x for x in s["scenarios"] if x["name"] == "exit at 2R")
     assert at2["avg_r"] == pytest.approx(2.0 - cost_r) and at2["d_avg_r"] == pytest.approx(2.0 - cost_r - 0.65)
+
+
+def test_gave_back_and_left_early():
+    db = sqlite3.connect(":memory:")
+    db.execute(SCHEMA)
+    db.executemany("INSERT INTO trade_bars VALUES ('X',?,?,?,?,?)", PATH)
+    t = summary([TRADE], db)["per_trade"][0]
+    # out at +1R gross; before the exit the best high was 5.20 (+1R); in the hour after, 5.66 (+3.3R)
+    assert t["gave_back_r"] == pytest.approx(0.0, abs=1e-6) and t["left_r"] == pytest.approx(2.3, abs=1e-6)

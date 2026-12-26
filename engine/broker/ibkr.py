@@ -501,6 +501,26 @@ class IBKRPaperAdapter(BrokerAdapter):
             formatDate=2), 30)
         return day_row(symbol, daily or [], ext or [])
 
+    async def day_minutes(self, symbol: str, day: dt.date) -> list[tuple]:
+        """One past (or today's) regular-hours day of 1-minute bars [(t, o, h, l, c)], for the mover timing stats."""
+        c = await self.qualify(symbol)
+        if c is None:
+            return []
+        end = dt.datetime.combine(day, dt.time(16, 0), ET).astimezone(dt.timezone.utc).strftime("%Y%m%d-%H:%M:%S")
+        bars = await asyncio.wait_for(self.ib.reqHistoricalDataAsync(
+            c, endDateTime=end, durationStr="1 D", barSizeSetting="1 min", whatToShow="TRADES", useRTH=True,
+            formatDate=2), 60)
+        out = []
+        for b in bars or []:
+            d = b.date if isinstance(b.date, dt.datetime) else None
+            if d is None:
+                continue
+            if d.tzinfo is None:
+                d = d.replace(tzinfo=dt.timezone.utc)
+            if d.astimezone(ET).date() == day:
+                out.append((int(d.timestamp()), float(b.open), float(b.high), float(b.low), float(b.close)))
+        return out
+
     async def rth_close(self, symbol: str):
         """Today's 4:00 PM close (regular hours daily bar)."""
         c = await self.qualify(symbol)

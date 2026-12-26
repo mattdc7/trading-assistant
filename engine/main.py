@@ -284,6 +284,31 @@ SCAN_CMDS = {"scans", "scan_state", "scan_save", "scan_delete", "scan_run"}
 SCANS: dict = {"runner": None}
 
 
+TIMING: dict = {"dt": None}
+
+
+def timing_loop(cfg, engine, broker, tracker):
+    """Low/high-of-day timing of each mover day (engine/daytiming.py), from IBKR 1-minute history."""
+    from .daytiming import DayTiming, collect_loop
+    dtm = DayTiming(cfg.get("daytiming", {}).get("db", "data/daytiming.sqlite"),
+                    int(cfg.get("daytiming", {}).get("min_days", 20)))
+    TIMING["dt"] = dtm
+
+    def symbols_for_day() -> dict:
+        out: dict = {}
+        try:
+            for day, sym in tracker.store.db.execute("SELECT day, symbol FROM movers WHERE mover_since IS NOT NULL"):
+                out.setdefault(day, set()).add(sym)
+        except Exception:  # noqa: BLE001
+            pass
+        r = SCANS.get("runner")
+        if r is not None:
+            for day, sym in r.book.db.execute("SELECT day, symbol FROM results WHERE scan_id='intraday'"):
+                out.setdefault(day, set()).add(sym)
+        return {d: sorted(v) for d, v in out.items()}
+    return collect_loop(dtm, broker, engine.clock, engine.now, symbols_for_day)
+
+
 def start_scans(cfg, engine, source, tracker, demo: bool):
     from .scans import ScanBook, ScanRunner
     sc = cfg.get("scans", {})
@@ -378,7 +403,7 @@ def handle_command(engine: Engine, msg: dict) -> dict:
         n = engine.disarm(sym, "trader")
         return {"ok": True, "info": f"{n} disarmed"}
     if c in ("session_trades", "journal_month", "journal_day", "ticker_log", "journal_note", "thumb",
-             "journal_growth", "chart_data", "day_shot", "traded_today", "pattern_stats", "journal_whatif"):
+             "journal_growth", "chart_data", "day_shot", "traded_today", "pattern_stats", "journal_whatif", "journal_timing"):
         return journal_command(engine, c, msg)
     if c == "exec_stats":
         return {"ok": True, "stats": engine.execution_stats()}
@@ -519,7 +544,7 @@ async def guard_loop(engine: Engine, interval: float) -> None:
 
 # ------------------------------------------------------------------ journal (trader request 2026-12-20)
 JOURNAL_CMDS = {"session_trades", "journal_month", "journal_day", "ticker_log", "journal_note", "exec_stats",
-                "journal_growth", "pattern_stats", "journal_whatif"}
+                "journal_growth", "pattern_stats", "journal_whatif", "journal_timing"}
 
 def journal_command(engine: Engine, c: str, msg: dict) -> dict:
     import base64
@@ -563,6 +588,11 @@ def journal_command(engine: Engine, c: str, msg: dict) -> dict:
         from .patterns import PATTERNS
         return {"ok": True, "stats": pb.stats(force=True), "labels": {k: [v[0], v[1]] for k, v in PATTERNS.items()},
                 "demo": pb.demo, "min_n": pb.min_n, "min_days": pb.min_days}
+    if c == "journal_timing":
+        dtm = TIMING.get("dt")
+        if dtm is None:
+            return {"ok": True, "timing": None, "info": "collected in Paper only (the demo has no real movers)"}
+        return {"ok": True, "timing": dtm.stats()}
     if c == "journal_whatif":
         from . import whatif as W
         rows = J.with_short_costs(engine.store, clock, [j for j in engine.store.journal_rows() if j.get("trade_id")])
@@ -964,7 +994,8 @@ async def run_paper(cfg, symbol: str) -> None:
                          scan_loop(), slot_loop(), intel_loop(cfg, engine, intel, tracker, intel_symbols),
                          borrow_loop(cfg, intel, tracker),
                          backfill_yesterday(), update_watch(),
-                         start_scans(cfg, engine, IBKRScanSource(broker, intel.alpaca), tracker, False))
+                         start_scans(cfg, engine, IBKRScanSource(broker, intel.alpaca), tracker, False),
+                         timing_loop(cfg, engine, broker, tracker))
 
 
 def main() -> None:

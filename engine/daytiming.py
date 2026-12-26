@@ -1,0 +1,157 @@
+"""When small-cap movers make their low and high of day (trader request 2026-12-26).
+
+The trader's observation to test: the low of day often comes around 10:00 ET and the high around 11:30, drifting
+a little earlier or later from day to day. For every mover (recorded by the app, or found by the intraday scan)
+the app keeps the regular-hours 1-minute day and records:
+
+    low of day and its time, high of day and its time (ET), which came first, minutes from the low to the high
+    (or from the high to the low on days the high came first: kept apart, so the low-to-high average means
+    something)
+
+Statistics show medians with the middle 50% range and the sample size, "not enough data" below `min_days`, and the
+drift as minutes per trading day from a straight line through each date's median time. These are after-the-fact
+statistics: the low and high of a day are only known once it is over. Movers are chosen because they ran, so the
+numbers describe stocks that moved, not small caps in general.
+"""
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import logging
+import sqlite3
+from pathlib import Path
+
+from .sessions import ET
+
+log = logging.getLogger(__name__)
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS day_timing (day TEXT, symbol TEXT, lod REAL, lod_t INTEGER, hod REAL, hod_t INTEGER,
+  low_first INTEGER, minutes INTEGER, open REAL, close REAL, source TEXT, PRIMARY KEY (day, symbol));
+"""
+OPEN_MIN = 9 * 60 + 30
+
+
+def clock_min(ts: int) -> int:
+    """Minutes after midnight ET."""
+    d = dt.datetime.fromtimestamp(ts, ET)
+    return d.hour * 60 + d.minute
+
+
+def fmt(m: float | None) -> str | None:
+    if m is None:
+        return None
+    m = int(round(m))
+    h, mm = divmod(m, 60)
+    return f"{(h - 1) % 12 + 1}:{mm:02d} {'AM' if h < 12 else 'PM'}"
+
+
+def timing(bars: list[tuple]) -> dict | None:
+    """bars: [(t, o, h, l, c), ...] one day's regular-hours 1-minute bars. The first bar at the extreme wins."""
+    rth = [b for b in bars if OPEN_MIN <= clock_min(int(b[0])) < 16 * 60]
+    if len(rth) < 30:
+        return None
+    lo = min(rth, key=lambda b: b[3])
+    hi = max(rth, key=lambda b: b[2])
+    low_first = lo[0] < hi[0]
+    return {"lod": lo[3], "lod_t": int(lo[0]), "hod": hi[2], "hod_t": int(hi[0]), "low_first": int(low_first),
+            "minutes": int(abs(hi[0] - lo[0]) // 60), "open": rth[0][1], "close": rth[-1][4]}
+
+
+def _q(xs: list[float], p: float) -> float | None:
+    if not xs:
+        return None
+    s = sorted(xs)
+    k = (len(s) - 1) * p
+    f = int(k)
+    return s[f] + (s[min(f + 1, len(s) - 1)] - s[f]) * (k - f)
+
+
+def _slope(points: list[tuple[int, float]]) -> float | None:
+    """Least-squares minutes per trading day."""
+    if len(points) < 2:
+        return None
+    n = len(points)
+    mx = sum(x for x, _ in points) / n
+    my = sum(y for _, y in points) / n
+    den = sum((x - mx) ** 2 for x, _ in points)
+    return None if not den else sum((x - mx) * (y - my) for x, y in points) / den
+
+
+class DayTiming:
+    def __init__(self, path: str | Path = "data/daytiming.sqlite", min_days: int = 20):
+        if str(path) != ":memory:":
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
+        self.db.executescript(SCHEMA)
+        self.min_days = min_days
+
+    def has(self, day: str, sym: str) -> bool:
+        return self.db.execute("SELECT 1 FROM day_timing WHERE day=? AND symbol=?", (day, sym)).fetchone() is not None
+
+    def add(self, day: str, sym: str, bars: list[tuple], source: str) -> dict | None:
+        t = timing(bars)
+        if t is None:
+            return None
+        self.db.execute("INSERT OR REPLACE INTO day_timing VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        (day, sym, t["lod"], t["lod_t"], t["hod"], t["hod_t"], t["low_first"], t["minutes"],
+                         t["open"], t["close"], source))
+        return t
+
+    def stats(self) -> dict:
+        rows = self.db.execute("SELECT day, symbol, lod_t, hod_t, low_first, minutes, lod, hod, open, close "
+                               "FROM day_timing ORDER BY day").fetchall()
+        lows = [clock_min(r[2]) for r in rows]
+        highs = [clock_min(r[3]) for r in rows]
+        lf = [r for r in rows if r[4]]
+        hf = [r for r in rows if not r[4]]
+
+        def dist(xs, as_clock=True):
+            f = fmt if as_clock else (lambda v: None if v is None else round(v))
+            return {"median": f(_q(xs, 0.5)), "p25": f(_q(xs, 0.25)), "p75": f(_q(xs, 0.75)), "n": len(xs)}
+        dates = sorted({r[0] for r in rows})
+        idx = {d: i for i, d in enumerate(dates)}
+        by_date = []
+        for d in dates:
+            ds = [r for r in rows if r[0] == d]
+            by_date.append({"day": d, "n": len(ds), "low": fmt(_q([clock_min(r[2]) for r in ds], 0.5)),
+                            "high": fmt(_q([clock_min(r[3]) for r in ds], 0.5)),
+                            "low_first": sum(r[4] for r in ds)})
+        recent = dates[-20:]
+        pts = lambda col: [(idx[r[0]], clock_min(r[col])) for r in rows if r[0] in recent]   # noqa: E731
+        return {"days": len(rows), "dates": len(dates), "enough": len(rows) >= self.min_days, "min_days": self.min_days,
+                "low_time": dist(lows), "high_time": dist(highs),
+                "low_first_share": round(len(lf) / len(rows), 3) if rows else None,
+                "low_to_high_min": dist([r[5] for r in lf], False), "high_to_low_min": dist([r[5] for r in hf], False),
+                "low_first_low_time": dist([clock_min(r[2]) for r in lf]),
+                "low_first_high_time": dist([clock_min(r[3]) for r in lf]),
+                "drift_low_min_per_day": None if len(recent) < 10 else round(_slope(pts(2)) or 0, 1),
+                "drift_high_min_per_day": None if len(recent) < 10 else round(_slope(pts(3)) or 0, 1),
+                "by_date": by_date[-30:],
+                "recent": [{"day": r[0], "symbol": r[1], "low": fmt(clock_min(r[2])), "high": fmt(clock_min(r[3])),
+                            "low_first": bool(r[4]), "minutes": r[5],
+                            "pct_up_low_to_high": round(r[7] / r[6] - 1, 3) if r[6] else None} for r in rows[-60:]]}
+
+
+async def collect_loop(dtm: DayTiming, broker, clock, now, symbols_for_day, interval_s: float = 600) -> None:
+    """At start, fill past mover days that are missing (up to 40 a run); after 16:05 ET, today's movers.
+    symbols_for_day() -> {day: [symbols]}. One IBKR history request every 2 seconds (pacing)."""
+    while True:
+        try:
+            today = clock.to_et(now()).date()
+            after_close = clock.to_et(now()).time() >= dt.time(16, 5)
+            todo = []
+            for day, syms in sorted(symbols_for_day().items(), reverse=True):
+                if day == today.isoformat() and not after_close:
+                    continue
+                todo += [(day, s) for s in syms if not dtm.has(day, s)]
+            for day, s in todo[:40]:
+                try:
+                    bars = await broker.day_minutes(s, dt.date.fromisoformat(day))
+                    dtm.add(day, s, bars, "ibkr")
+                except Exception:  # noqa: BLE001 - one ticker's history failing must not stop the others
+                    log.exception("day timing history failed for %s %s", s, day)
+                await asyncio.sleep(2)
+        except Exception:  # noqa: BLE001
+            log.exception("day timing collection failed")
+        await asyncio.sleep(interval_s)

@@ -93,6 +93,20 @@ def replay(trade: dict, bars: list[tuple]) -> dict:
     after = [b for b in bars if b[0] + 60 > t_in]          # from the entry minute on
     hit_stop = lambda b, s=stop: (b[3] <= s) if sign > 0 else (b[2] >= s)   # noqa: E731
     out: dict[str, float | None] = {}
+    # the best price between entry and exit (profit given back) and in the hour after the exit, up to the stop
+    # (left early) -- e.g. in at 1, out at 1.5, price reached 2 before the exit or after it
+    held = [b for b in after if b[0] < t_out]
+    if held:
+        best = max(b[2] for b in held) if sign > 0 else min(b[3] for b in held)
+        out["_best_before"] = sign * (best - entry) / r
+    post, best_after = [b for b in after if t_out - 60 < b[0] <= t_out + AFTER_S], None
+    for b in post:
+        if hit_stop(b):
+            break
+        px = b[2] if sign > 0 else b[3]
+        best_after = px if best_after is None else (max(best_after, px) if sign > 0 else min(best_after, px))
+    if best_after is not None:
+        out["_best_after"] = sign * (best_after - entry) / r
     # fixed targets
     for k in TARGETS:
         tgt = entry + sign * k * r
@@ -152,9 +166,14 @@ def summary(rows: list[dict], db, min_trades: int = 20) -> dict:
         cost_r = (float(j.get("realized") or 0) - float(j["net"])) / risk      # costs, locates, borrow in R
         t_in, t_out = float(j.get("opened_ts") or j["ts"]), float(j["ts"])
         sc = replay(j, bars_for(db, j["symbol"], t_in - BEFORE_S, t_out + AFTER_S))
+        gross_r = float(j["net_r"]) + cost_r
+        bb, ba = sc.pop("_best_before", None), sc.pop("_best_after", None)
         trades.append({"id": j.get("trade_id"), "symbol": j["symbol"], "side": j.get("side"), "ts": t_out,
                        "actual_r": float(j["net_r"]), "marked_r": None if j.get("marked_r") in (None, "") else float(j["marked_r"]),
                        "best_r": None if j.get("mfe_r") in (None, "") else float(j["mfe_r"]) - cost_r,
+                       "gave_back_r": None if bb is None else max(0.0, bb - gross_r),
+                       "left_r": None if ba is None else max(0.0, ba - gross_r),
+                       "best_before_r": None if bb is None else bb - cost_r, "best_after_r": None if ba is None else ba - cost_r,
                        "scen": {k: (None if v is None else v - cost_r) for k, v in sc.items()}})
     n = len(trades)
     act = [t["actual_r"] for t in trades]
@@ -177,6 +196,10 @@ def summary(rows: list[dict], db, min_trades: int = 20) -> dict:
                        "avg_actual_r": mean([t["actual_r"] for t in marked]),
                        "reached": rate([1 if (t["best_r"] or -9) >= t["marked_r"] else -1 for t in marked]),
                        "avg_shortfall_r": mean([t["marked_r"] - t["actual_r"] for t in marked])},
+            "gave_back_avg_r": mean([t["gave_back_r"] for t in trades if t["gave_back_r"] is not None]),
+            "left_avg_r": mean([t["left_r"] for t in trades if t["left_r"] is not None]),
+            "better_before": sum(1 for t in trades if (t["gave_back_r"] or 0) > max(t["left_r"] or 0, 0.05)),
+            "better_after": sum(1 for t in trades if (t["left_r"] or 0) > max(t["gave_back_r"] or 0, 0.05)),
             "hindsight_best_avg_r": mean([t["best_r"] for t in trades if t["best_r"] is not None]),
             "scenarios": scenarios,
             "per_trade": [{k: v for k, v in t.items() if k != "scen"} for t in trades[-200:]]}
